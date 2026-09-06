@@ -34,6 +34,8 @@ class GatewayEventMapperTest {
         val failures = mutableListOf<GatewayTurnFailure>()
         val statusUpdates = mutableListOf<Pair<String?, String>>()
         val statusClears = mutableListOf<String>()
+        val notices = mutableListOf<GatewayAgentNotice>()
+        val noticeClears = mutableListOf<String>()
         val sessionIds = mutableListOf<String>()
         var starts = 0
         var turnCompletes = 0
@@ -42,6 +44,7 @@ class GatewayEventMapperTest {
         var usage: UsageInfo? = null
         var usageCalls = 0
         val errors = mutableListOf<String>()
+        val submitRejections = mutableListOf<String>()
 
         val callbacks = GatewayTurnCallbacks(
             onSessionId = { sessionIds += it },
@@ -70,6 +73,9 @@ class GatewayEventMapperTest {
             onFailure = { failures += it },
             onStatusUpdate = { kind, text -> statusUpdates += kind to text },
             onStatusClear = { statusClears += it },
+            onNoticeShow = { notices += it },
+            onNoticeClear = { noticeClears += it },
+            onSubmitRejected = { submitRejections += it },
         )
     }
 
@@ -121,6 +127,45 @@ class GatewayEventMapperTest {
         mapperWith(r).onEvent("thinking.delta", obj("""{"text":"considering the tradeoffs"}"""))
         assertEquals(listOf("considering the tradeoffs"), r.thinkingDeltas)
         assertTrue(r.statusUpdates.isEmpty())
+    }
+
+    @Test
+    fun `official notice show and clear preserve exact keyed contract`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+
+        mapper.onEvent(
+            "notification.show",
+            obj(
+                """{"text":"⚠ Credits depleted","level":"warn","kind":"sticky","ttl_ms":null,"key":"credits.depleted","id":"notice-1"}""",
+            ),
+        )
+        mapper.onEvent("notification.clear", obj("""{"key":"credits.depleted"}"""))
+
+        assertEquals(
+            GatewayAgentNotice(
+                text = "⚠ Credits depleted",
+                level = "warn",
+                kind = "sticky",
+                ttlMs = null,
+                key = "credits.depleted",
+                id = "notice-1",
+            ),
+            r.notices.single(),
+        )
+        assertEquals(listOf("credits.depleted"), r.noticeClears)
+    }
+
+    @Test
+    fun `malformed official notices remain forward compatible no ops`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+
+        mapper.onEvent("notification.show", obj("""{"level":"info"}"""))
+        mapper.onEvent("notification.clear", obj("""{"key":"   "}"""))
+
+        assertTrue(r.notices.isEmpty())
+        assertTrue(r.noticeClears.isEmpty())
     }
 
     @Test
@@ -440,8 +485,29 @@ class GatewayEventMapperTest {
         val mapper = mapperWith(r)
         mapper.onEvent("error", obj("""{"message":"model exploded"}"""))
         assertEquals(listOf("model exploded"), r.errors)
+        assertTrue(r.submitRejections.isEmpty())
         assertTrue(mapper.turnEnded)
         assertEquals(0, r.completes)
+    }
+
+    @Test
+    fun `session ownership error is an authoritative submit rejection`() {
+        val r = Recorder()
+        val mapper = mapperWith(r)
+        val message =
+            "Session fresh-1 already has a live owner (webui, pid 42, running 0m). " +
+                "Only one surface at a time may run a session, because a second one would reason from stale history."
+
+        mapper.onEvent(
+            "error",
+            obj(
+                """{"message":"Session fresh-1 already has a live owner (webui, pid 42, running 0m). Only one surface at a time may run a session, because a second one would reason from stale history."}""",
+            ),
+        )
+
+        assertEquals(listOf(message), r.submitRejections)
+        assertTrue(r.errors.isEmpty())
+        assertTrue(mapper.turnEnded)
     }
 
     // --- Tools ---
@@ -500,6 +566,24 @@ class GatewayEventMapperTest {
 
         assertEquals(
             listOf("t3" to "{\"command\":\"echo live\",\"timeout\":30}"),
+            recorder.toolStartArgs,
+        )
+    }
+
+    @Test
+    fun `wrapped image generation start exposes the effective tool identity`() {
+        val recorder = Recorder()
+        val mapper = mapperWith(recorder)
+        mapper.onEvent(
+            "tool.start",
+            obj(
+                """{"tool_id":"img-1","name":"tool_call","args":{"name":"image_generate","arguments":{"prompt":"test","aspect_ratio":"landscape"}}}""",
+            ),
+        )
+
+        assertEquals(listOf("img-1" to "image_generate"), recorder.toolStarts)
+        assertEquals(
+            listOf("img-1" to "{\"prompt\":\"test\",\"aspect_ratio\":\"landscape\"}"),
             recorder.toolStartArgs,
         )
     }

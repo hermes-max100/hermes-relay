@@ -59,8 +59,9 @@
 ### 3. Chat via Direct API, Not Relay Proxy
 
 **Status:** Superseded as the standard route by ADR 38 (2026-07-18). Direct API
-chat remains the automatic fallback and an advanced headless compatibility
-mode; the upstream Dashboard/Gateway is now the primary connection surface.
+chat remains an explicit API-only/headless compatibility mode; the upstream
+Dashboard/Gateway is now the primary connection surface. ADR 71 removes
+availability-driven fallback between their non-interchangeable session stores.
 
 **Decision:** ~~Chat channel proxies through the relay to the WebAPI.~~ **Updated:** Chat now connects directly from the Android app to the Hermes API Server via HTTP/SSE. The relay server is only used for bridge and terminal channels.
 
@@ -266,7 +267,7 @@ not require an API endpoint or API bearer when dashboard chat is ready.
 
 ### 12. Android as a Hermes Platform/Channel — "Threads" (Shipped 2026-06-28; unified-session model 2026-06-29)
 
-> **Status (2026-08-12):** SHIPPED as the `phone` platform plugin (`plugin/phone_platform.py`) — registered via `ctx.register_platform` with **no fork** (the ~16-file upstream change sketched below was avoided; the original research predates the open plugin-platform registry). Two-way reply is device-verified. Agent-facing entry is `send_message target=phone` (the stale `target=mobile:<device_id>` syntax below is superseded); standalone cron delivery uses the registered sender, and the adapter publishes its canonical home destination through upstream's channel directory. Live cron certification remains tracked in TODO.md.
+> **Status (2026-08-12):** SHIPPED as the `phone` platform plugin (`plugin/phone_platform.py`) — registered via `ctx.register_platform` with **no fork** (the ~16-file upstream change sketched below was avoided; the original research predates the open plugin-platform registry). Two-way reply is device-verified. Agent-facing entry is `send_message target=phone` (the stale `target=mobile:<device_id>` syntax below is superseded); standalone cron delivery uses the registered sender, and the adapter publishes its canonical home destination through upstream's channel directory. Live cron certification remains tracked in docs/project/TODO.md.
 >
 > **Decision (2026-06-29) — unified-session "Threads", not a separate surface:** the proactive agent↔phone conversation is **not** a separate app lane/tab/segment. It is a **source-tagged session inside the one Chat surface** — a **Thread** (`source=phone`). The three things distinguishing a Thread from a normal gateway chat are *session properties*, not a separate UI: (a) the agent can initiate a turn, (b) it rides the relay `proactive` transport and is relay-gated, (c) it's a standing/named DM. **Scrollback = the gateway session store** (same read path Chat uses); **live receive = the relay `proactive` push** (→ notification); **send = `proactive.reply`**. The local `ProactiveInboxStore` is demoted to a live-push cache + outbox (no parallel history). The Thread capability is surfaced in the **connection best-path/capability UI** (a relay-tier capability, like terminal/bridge/voice) and as a clean **Threads** entry (thread-spool icon, NOT a phone glyph) pinned atop the session drawer when active — never a connection-wizard step. Degrades cleanly: no relay plugin → no `source=phone` sessions → Chat is unchanged (standard-path-safe). This **supersedes the earlier "separate Agent lane / 4th nav segment" sketch** and folds in the "show chat source/platform attribution in Chat" goal in one stroke.
 >
@@ -376,6 +377,14 @@ Key data classes: `MessageEvent` (inbound), `SendResult` (outbound), `SessionSou
 - `~/.hermes/hermes-agent/website/docs/user-guide/features/skills.md` — upstream skill distribution spec
 
 ### 14. Inbound Media via Plugin-Owned Relay Endpoint, Not Upstream Gateway (2026-04-11)
+
+**Status (2026-08-31): Superseded for ordinary media.** Current upstream
+Hermes Dashboard/Desktop provides authenticated file download, streaming, and
+bounded preview routes. Android now prefers those upstream routes for ordinary
+`MEDIA:` paths and file references. The token registry remains valid for
+explicit Relay tokens, phone-control screenshots, sensitivity metadata, and
+older-host compatibility; it is no longer a prerequisite for standard inbound
+attachments. See [`upstream-surface-matrix.md`](upstream-surface-matrix.md).
 
 **Decision:** Agent-initiated media (screenshots, and any future file-producing tool) is delivered to the phone via a new loopback-register + bearer-fetch pair of routes on our own relay server (`POST /media/register` → `GET /media/{token}`), not by relying on hermes-agent's upstream `extract_media()` / `send_document()` machinery. Tools emit a `MEDIA:hermes-relay://<token>` marker in their chat response text; the phone parses the marker out of the SSE stream and fetches bytes out-of-band over authenticated HTTPS.
 
@@ -2210,7 +2219,7 @@ starting connectivity does not itself require or imply a tool grant.
 
 ## ADR 38 — Dashboard/Gateway is the primary Android connection surface
 
-**Status:** Accepted (2026-07-18).
+**Status:** Superseded by ADR 71 for chat fallback semantics (2026-08-31).
 
 **Context.** Android originally treated the API server URL and bearer key as the
 identity and prerequisite for every saved connection. The app later gained the
@@ -2226,7 +2235,7 @@ stable identity independent of endpoint URLs.
 - **Dashboard/Gateway is standard.** It owns primary chat, dashboard auth,
   sessions, Manage, and Vanilla Hermes voice against unmodified upstream Hermes.
 - **API server is optional.** When discovered or explicitly configured, it is an
-  automatic chat fallback and an advanced headless compatibility surface. Its
+  API-only chat and advanced headless compatibility surface. Its
   bearer is requested and validated only when that endpoint is configured.
 - **Relay is optional.** It adds pairing, terminal, bridge/device control,
   media, notification companion, enhanced voice, and desktop tooling. It never
@@ -2238,15 +2247,14 @@ stable identity independent of endpoint URLs.
   profile's authoritative Hermes session database without proxying chat.
   Native Gateway lifecycle events take precedence, and absence of the optional
   route silently restores the vanilla behavior.
-- **Readiness is capability-based.** Chat, Manage, Voice, API fallback, and
+- **Readiness is capability-based.** Chat, Manage, Voice, Direct API, and
   Relay extensions report their own state. A missing optional endpoint does not
   mark the whole connection unhealthy.
-- **Routing is automatic.** Chat prefers Dashboard/Gateway and falls back to the
-  API server only when configured and usable. Users choose a transport only in
-  advanced diagnostics or compatibility settings, not during normal setup.
-  Endpoint discovery may advertise a conventional API route, but does not enable
-  that optional fallback unless the connection has persisted API configuration;
-  cold-start state remains unconfigured until that persisted value is hydrated.
+- **Routing is owner-bound.** Standard Chat uses Dashboard/Gateway. Legacy
+  API-only records and explicit advanced compatibility selections use the API
+  server. Live authentication or reachability never changes an open chat's
+  owner. Endpoint discovery may advertise a conventional API route, but does
+  not enable it for a Dashboard-owned conversation.
 
 **Product flow.** Normal onboarding asks for one Hermes address, discovers the
 Dashboard/Gateway, authenticates through its supported provider, and finishes
@@ -2260,8 +2268,8 @@ An API endpoint or Relay can be added later without recreating the connection.
 
 - Dashboard-only Hermes connections can chat, manage, use sessions, and use
   Vanilla Hermes voice without fake API credentials.
-- API outages do not degrade a healthy Gateway session; they remove only the
-  fallback capability.
+- API outages do not degrade a healthy Gateway session; they affect only an
+  explicit Direct API compatibility conversation.
 - Connection storage, diagnostics, backup/restore, route discovery, pairing,
   and profile/session scoping must tolerate independently absent endpoints.
 - Legacy API-only users keep working, but public documentation no longer teaches
@@ -3232,7 +3240,7 @@ escalation remains reserved and reports disabled. The optional driver is not
 bundled or updated by Hermes-Relay, and Hermes forces driver telemetry off for
 every child process it starts. The legacy engine remains the default and the
 fail-closed fallback while the live Windows acceptance and remaining scope,
-redaction, and grant-bridge hardening gates tracked in `TODO.md` stay open.
+redaction, and grant-bridge hardening gates tracked in `docs/project/TODO.md` stay open.
 
 **Second-phase refinement (2026-08-13).** CUA is the preferred/default setting
 for new structured-control sessions; the original Windows input path is named
@@ -3710,15 +3718,20 @@ live even when upstream had already persisted the final answer. The earlier
 visible-chat Idle reattach fix covered a socket that closed after foreground
 prewarm; it did not cover this already-active turn state.
 
-**Decision.** A Gateway turn may settle from `session.activate` or exact-session
-`session.info` only when the turn has already received turn-scoped activity and
-upstream reports `running=false`. Pre-start idle snapshots are ignored because
-they can race prompt admission. This backstop is a successful server-owned
-settle, not cancellation or transport failure: Android completes the local
-stream, keeps the durable session identity, performs bounded identity-fenced
-history reconciliation, and never resubmits through API fallback. Cold open
-continues to use `session.resume`; an authoritative resume rejection remains
-visible and cannot create or switch to a replacement context.
+**Decision.** A Gateway turn may settle from `session.activate`, exact-session
+`session.info`, or an exact live/durable `session.active_list` row only when the
+turn is Android-owned, has already received turn-scoped activity, and upstream
+reports `running=false` or Idle. The active-list request captures the exact turn
+and its progress generation; a session/profile switch, cancellation, newer turn,
+or intervening live event rejects the delayed snapshot. Pre-start idle snapshots
+and passively observed Desktop/TUI turns are never eligible. This backstop is a
+successful server-owned settle, not cancellation or transport failure: Android
+completes the local stream, keeps the durable session identity, performs bounded
+identity-fenced history reconciliation, consumes one late terminal without
+double-completion, and never resubmits through API fallback. A locally queued
+correction drains once through its existing owner chain after settlement. Cold
+open continues to use `session.resume`; an authoritative resume rejection
+remains visible and cannot create or switch to a replacement context.
 
 The recovery writes one bounded content-free diagnostic containing only route,
 missing-terminal phase, and reconciliation action. It records no prompt or
@@ -3730,7 +3743,7 @@ the session, duplicate submission, wrong-session events, or an arbitrary timer.
 Normal terminal delivery is unchanged, queued turns retain their existing
 ownership, Relay remains optional, and unmodified upstream compatibility is
 preserved. Physical certification across the reported device/network matrix
-remains tracked in `TODO.md`.
+remains tracked in `docs/project/TODO.md`.
 
 ---
 
@@ -3772,7 +3785,7 @@ be considered later without being silently introduced now.
 
 ## ADR 66 — Android Supervised Mode is a parent-controlled client policy
 
-**Status:** Implemented in code; physical managed-device certification pending (2026-08-24).
+**Status:** Implemented in code; app-specific parent credential and physical managed-device certification pending (2026-08-31).
 
 **Context.** Some operators prepare a deliberately restricted Hermes profile
 for use through a parent-supervised Android client. The profile remains the
@@ -3784,9 +3797,10 @@ child security or as a server-enforced account type.
 **Decision.** Android will treat Supervised Mode as an opt-in, locally enforced
 policy pinned to one existing Connection and one existing Hermes profile. The
 parent is responsible for preparing and reviewing that profile before enabling
-the mode. Entering, changing, or leaving the parent policy requires Android
-device authentication. That prompt authenticates an enrolled device user, not
-a distinct server-side parent identity. While the policy is active, the app restores directly
+the mode. Entering, changing, or leaving the parent policy requires the
+app-global parent PIN or password. Android's screen lock, device credential,
+and enrolled biometrics are not parent authority because the supervised user
+may legitimately control them. While the policy is active, the app restores directly
 into a restricted root and never renders the ordinary app behind an
 authentication prompt. A missing Connection, missing profile, malformed policy,
 failed authentication, process restart, or restored route that cannot prove its
@@ -3799,6 +3813,37 @@ policy editor or full application settings. Backgrounding, inactivity, process
 recreation, and leaving parent settings relock parent access according to the
 policy. Deep links, notification actions, restored navigation, shortcuts, and
 programmatic routes pass the same gate.
+
+The parent credential store persists only salted verifiers in app-private
+DataStore. Parent and recovery verifiers use independent 128-bit salts and
+PBKDF2-HMAC-SHA256 with 310,000 iterations; candidate comparison is
+constant-time. Five failures start a persisted 30-second delay, repeated
+failures increase it to a capped 15 minutes, and successful verification clears
+the counter. Enrollment first requires an explicit choice: an exactly six-digit
+PIN entered through the app keypad, or a password of at least eight and at most
+64 characters entered through the normal password keyboard. It returns a randomly
+generated six-word recovery phrase exactly once. Six distinct words from a
+128-word vocabulary provide about 42 bits of entropy: deliberately less than the
+previous opaque code, but materially easier to read, type, and send for this
+family-facing client restriction. Authenticated change and recovery
+reset replace both verifiers and issue a new recovery phrase; unauthenticated
+enrollment cannot overwrite an existing or corrupt record.
+
+An authenticated parent may remove the app-global credential without presenting
+the recovery phrase. Removal atomically deletes the credential record and sets
+every supervised policy to `enabled = false`, so no policy can remain active
+without an unlock path. All other policy configuration is retained for later
+re-enrollment. It does not delete server-owned Hermes sessions or history. If both the parent
+credential and recovery phrase are lost, the deliberate last-resort escape hatch
+is Android's **Clear data** action for the app. Uninstall/reinstall is not the
+documented recovery path because Android backup restore may restore local state.
+
+Missing, malformed, unsupported-version, weakened-KDF, and unreadable records
+fail closed. A legacy enabled policy has no trustworthy app parent identity to
+migrate, so it stays at the restricted root. Recovery requires resetting local
+app data, reconnecting, and configuring Supervised Mode again; Android must not
+disable the policy or promote the current device user automatically. Server
+sessions and history are not deleted by that local reset.
 
 The parent policy controls capabilities rather than imposing a special
 attachment count. Initial capabilities are text chat, new chat, cancel, steer,
@@ -3872,8 +3917,28 @@ or applicable legal obligations. Public language uses **Supervised Mode** or
 **parent-controlled client**, not "child account," "safe for children," or
 "server enforced."
 
+The verifier design raises the cost of an offline guess but cannot make a
+six-digit PIN high entropy. A privileged attacker who can copy or roll back the
+app-private store can attempt guesses offline or weaken the persisted backoff;
+device integrity, backup policy, and a strong parent password remain relevant.
+The recovery phrase may be copied or shared with a brief instruction to remove
+the message or saved copy from the phone after it reaches a parent-only place.
+It must otherwise be stored outside the supervised user's reach. Stock
+Android also cannot give one app a parent-only biometric enrollment or tell the
+app which enrolled fingerprint or face authenticated. Biometric convenience may
+be considered only as an explicit second layer over this app credential, never
+as proof of a distinct parent.
+
+**Localization decision.** Until physical certification and fluent security-copy
+review, the Supervised Mode and parent-authentication surface remains canonical
+English in every app locale. It intentionally falls back to English and must not
+be described as localized. Security-critical setup, recovery, migration, and
+lockout wording will move into the translated catalogs together after review;
+machine-translating only part of this boundary is not accepted.
+
 **Verification gate.** Implementation requires policy, authentication,
-navigation, process-death, deep-link, notification, capability, attachment,
+navigation, KDF-record validation, persisted throttling, change/recovery
+rotation, corruption/migration, process-death, deep-link, notification, capability, attachment,
 voice, session-ownership, Relay-tag, and revocation tests. Physical testing must
 cover the exact Android build on a managed/restricted device, including relock,
 restart, offline recovery, and attempts to escape the restricted root. Until
@@ -4034,9 +4099,10 @@ The precedence is:
    revalidated. A failed or unsupported live refresh is **Unavailable**.
 
 Android resolves each active-list row through exact foreground or detached
-ownership already held by that client, or explicit profile metadata if a
-future upstream sends it. A bounded REST directory never proves that a durable
-`session_key` is globally unique. Ambiguous or unresolved rows apply no status.
+ownership already held by that client, explicit profile metadata if a future
+upstream sends it, or the currently selected passive session when its durable
+`session_key` has exactly one owner in the current connection directory.
+Duplicate same-id owners across profiles remain ambiguous and apply no status.
 Resolved rows from a partial snapshot may update their exact owners, but they
 cannot infer absence. A missing row clears stale live state for a scope only
 when the successful process-wide snapshot was complete and every relevant row
@@ -4052,7 +4118,7 @@ visible without mislabeling their parent turn. Older Gateways remain usable
 but show Unavailable when no exact local terminal truth exists. Declarative
 Gateway scenarios cover all four upstream states, complete-snapshot
 disappearance, client-side profile isolation, and method-not-found; physical
-and current-host certification remains tracked in `TODO.md`. An upstream
+and current-host certification remains tracked in `docs/project/TODO.md`. An upstream
 profile field/filter or explicitly owned aggregate activity route would remove
 the remaining ambiguity for multi-profile clients.
 
@@ -4076,7 +4142,10 @@ paths, which concern exact Android-owned checkpoints.
 and saved-session selection establish only the shared Gateway socket. They use
 profile-scoped REST history plus process-wide `session.active_list`; while an
 unowned row with the selected durable id is live, Android performs bounded
-history refreshes and one final read after settlement. These observer paths send
+history refreshes and one final read after settlement. When that durable id has
+exactly one owner in the current connection directory, the same read-only row
+also projects Working or Waiting for the selected session; duplicate cross-profile
+owners remain neutral. These observer paths send
 no `session.resume`, `session.activate`, `prompt.submit`, or `session.interrupt`.
 Exact Android-owned checkpoints retain `session.activate` with durable-resume
 fallback, and explicit send or session-config actions may resume because the user
@@ -4157,6 +4226,12 @@ longer current.
   hidden-source exclusions server-side. Near-end scrolling appends subsequent
   50-row `offset` pages under the same owner/generation; older rows never block
   the first-open critical path.
+- Routine transcript open, restore, and post-turn reconciliation request one
+  latest 500-row page, matching the rows Android can retain. Complete
+  oldest-first pagination is reserved for positional recovery that proves it
+  needs older anchors. Each Dashboard JSON response is rejected above the
+  Android byte limit before parsing, and aggregate complete reads retain their
+  independent row/payload ceilings.
 - A refresh over existing rows is quiet. The exact connection/profile cache
   remains visible until authoritative replacement rows arrive. An uncached
   profile may show loading, but a failed read never means "no sessions."
@@ -4192,3 +4267,138 @@ large profile database remains a separate certification gate.
 `apps/desktop/src/app/session/hooks/use-session-list-actions.ts`. Android wiring
 lives in `DashboardApiClient`, `HermesRuntimeBinder`, `ChatScreen`, and
 `ChatViewModel`.
+
+---
+
+## ADR 71 — Android conversations are transport-affine
+
+**Status:** Accepted (2026-08-31).
+
+**Context.** Standard Android Chat now follows the upstream Dashboard/Gateway
+model, but Auto resolution still changed a live conversation to API-server
+sessions, completions, or runs when Dashboard sign-in expired or Gateway became
+unavailable. The optional API server could therefore make Chat appear connected
+and even complete a local turn while Dashboard session/history reads returned
+401. Gateway and API-server session ids belong to different databases and are
+not interchangeable, especially for named profile homes. Reachability of one
+surface is not authority to mutate a conversation owned by the other.
+
+**Decision.** Every Android conversation binding includes its transport owner
+alongside connection, profile, and session identity.
+
+- A standard saved connection's Auto owner is Gateway and does not change with
+  Gateway availability. `SignInRequired` requests Dashboard sign-in; a temporary
+  failure preserves transcript, draft, attachments, queued destination, and
+  retry state.
+- Missing Gateway clients and failed Gateway preflight never dispatch the turn
+  through API-server SSE. Attachments, voice sends, slash commands, queued
+  turns, session restore, and profile switches all use the same bound owner.
+- A legacy connection with API configuration but no persisted Dashboard route
+  remains API-only. Existing `api_…` records retain their API session slot.
+  Advanced manual Direct API selection is explicit and takes effect for a new
+  chat; it does not migrate an existing Gateway transcript or session.
+- Cold-start restoration selects the persisted session slot from the saved
+  connection/manual preference, not a transient auth or health verdict.
+  Dashboard history remains authoritative for Gateway bindings; API session
+  history remains authoritative only for API-owned bindings.
+- User-facing Connected and ordinary route labels describe the active binding
+  owner. A reachable sibling endpoint cannot mask sign-out or failure. Exact
+  endpoint names remain available in advanced diagnostics/compatibility UI.
+
+**Consequences.** Sessions, runs, and completions remain useful for legitimate
+API-only/headless clients, compatibility testing, and existing API records, but
+they are no longer automatic recovery for standard Chat. Users retry or sign in
+without losing local work, named profiles cannot cross databases silently, and
+readiness reflects the conversation that will actually receive the next turn.
+
+---
+
+## ADR 72 — Plugin and CLI+UI release tags are approval-created
+
+**Status:** Accepted (2026-09-01).
+
+**Context.** Plugin and CLI+UI tag workflows correctly rejected stable tags
+outside `main` and prerelease tags outside `dev`, but that validation occurred
+only after an operator pushed the tag. The CLI+UI release recipe also told
+operators to tag a prerelease from `main`, contradicting the canonical branch
+contract. A rejected tag therefore left a failed check on an otherwise healthy
+release commit and required destructive tag recovery before publication.
+
+**Decision.** The normal Plugin and CLI+UI release path validates first and
+creates the tag second. A single manual approval workflow:
+
+- always runs the trusted workflow definition from `main`, then selects the
+  exact `origin/main` tip for stable versions or `origin/dev` for prereleases;
+- verifies the surface-owned version metadata and matching changelog heading;
+- refuses an existing tag, then creates the exact `server-v*` or `desktop-v*`
+  ref at the validated commit; and
+- dispatches the trusted release workflow from `main`, whose jobs explicitly
+  check out and revalidate that immutable tag.
+
+Direct tag pushes remain a recovery path and retain the same fail-closed
+metadata and branch-containment checks. Approval does not weaken release tests,
+change stable/prerelease source branches, or combine the independently
+versioned Plugin and CLI+UI artifacts.
+
+**Consequences.** Routine releases cannot create a known-invalid tag before
+discovering a branch mismatch. A tag created with `GITHUB_TOKEN` does not
+recursively trigger Actions, so approval explicitly dispatches the release
+workflow and the release workflow supports both tag-push and approved-dispatch
+events. The workflow must exist on `main` before the approval surface is used.
+
+**Key files:**
+
+- `.github/workflows/approve-release-extensions.yml`
+- `.github/workflows/release-plugin.yml`
+- `.github/workflows/release-cli.yml`
+- `RELEASE.md`
+
+---
+
+## ADR 73 — Release promotion reuses immutable exact-tree evidence
+
+**Status:** Accepted (2026-09-01).
+
+**Context.** A coordinated release previously compiled Android up to four
+times: local release verification, release-prep PR CI, private Play preflight,
+and public tag publication. The canonical `dev` to `main` PR also repeated the
+same path-aware matrix even when its synthetic merge produced the exact Git
+tree already tested before integration. Rebuilding identical source increased
+elapsed time without adding byte-level provenance.
+
+**Decision.** Release evidence is content-addressed by Git tree and promoted
+only through immutable GitHub Actions artifacts.
+
+- Play preflight is the one stable Android signing/build authority. It stores
+  the exact signed sideload APK, Play AAB, both R8 mappings, a manifest with
+  version/commit/tree/size/hash metadata, and checksums for public assets.
+- Stable Android publication downloads that artifact by immutable ID, verifies
+  its successful trusted workflow run and full manifest, reruns package-level
+  DEX/native checks, promotes the existing Play draft, and publishes the same
+  APK/AAB bytes. Prerelease candidates retain their independent build path.
+- Every successful Required-checks run stores a small tree-keyed proof after
+  all selected jobs pass. A canonical `dev` to `main` PR may reuse it only when
+  the simulated merge tree equals the `dev` tree exactly. Missing proof or any
+  content change automatically runs the ordinary matrix.
+- Local Android release iteration runs metadata and release-presentation tests;
+  exact pushed commits still require CI and Play preflight.
+- A coordinated approval workflow dispatches independently validated surface
+  approvals concurrently; it does not combine tags or artifact contracts.
+- Trusted desktop CI and the CLI+UI release workflow share a lockfile- and
+  exact-source-keyed Rust/Tauri target cache. Release tags may restore the
+  default branch's exact build state; cache misses retain the full build path.
+
+**Consequences.** Stable Android bytes are built once, evidence reuse fails
+closed on tree or hash drift, and release PRs avoid duplicate work without
+weakening branch protection. Actions artifact retention becomes part of the
+release window: expired evidence causes a safe rebuild/fallback, never an
+approval bypass.
+
+**Key files:**
+
+- `.github/workflows/play-preflight-android.yml`
+- `.github/workflows/release-android.yml`
+- `.github/workflows/ci-required.yml`
+- `.github/workflows/approve-release-train.yml`
+- `scripts/android_release_artifacts.py`
+- `scripts/android-prepush.py`

@@ -1,0 +1,55 @@
+name: CI — JARVIS Mobile
+
+on:
+  pull_request:
+    paths:
+      - "app/**"
+      - "docs/jarvis/**"
+      - "docs/superpowers/specs/2026-09-06-jarvis-mobile-production-hardening-design.md"
+      - "docs/superpowers/plans/2026-09-06-jarvis-mobile-production-hardening.md"
+      - ".github/workflows/ci-jarvis-mobile.yml"
+  push:
+    branches:
+      - "ai/jarvis-mobile-unified-client"
+    paths:
+      - "app/**"
+      - ".github/workflows/ci-jarvis-mobile.yml"
+
+concurrency:
+  group: jarvis-mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  journal-contract:
+    name: Durable execution journal
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6.3.0
+
+      - name: Run JARVIS execution journal tests
+        run: |
+          ./gradlew :app:testSideloadDebugUnitTest \
+            --tests com.hermesandroid.relay.bridge.BridgeExecutionJournalTest \
+            --console=plain
+
+      - name: Upload failed test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-mobile-test-reports
+          path: app/build/reports/tests/
+          retention-days: 7
