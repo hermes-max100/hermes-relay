@@ -67,6 +67,19 @@ interface VoiceBridgeIntentHandler {
      * Play flavor: always false — the no-op handler never queues anything.
      */
     fun hasPendingDestructive(): Boolean
+
+    /**
+     * Resolve a pending everyday owner-ordered voice action via a single
+     * spoken "yes" ONLY when on-device speaker voice match confirms the owner.
+     *
+     * Returns null when no pending action is awaiting confirmation or the
+     * utterance is not an approval response. High-consequence tap-only actions
+     * and unverified/non-owner speakers NEVER approve via speech.
+     */
+    suspend fun tryResolveSpokenApproval(
+        transcribedText: String,
+        voiceMatchResult: com.hermesandroid.relay.wake.VoiceMatchResult?,
+    ): IntentResult? = null
 }
 
 /**

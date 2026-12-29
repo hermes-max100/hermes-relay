@@ -273,40 +273,101 @@ class BridgeSafetyManager(
         schedulePersistedExpiry(connectionId)
     }
 
+    /** Unified §7 hands safety gate shared with voice intents and overlay controls. */
+    val unifiedGate: UnifiedHandsSafetyGate = UnifiedHandsSafetyGate.shared
+
     // ── Blocklist ────────────────────────────────────────────────────────
 
     /**
-     * Returns false iff [packageName] is explicitly blocklisted. A null
-     * or blank package (accessibility service hasn't seen a window yet)
-     * is treated as allowed — we can't block what we don't know.
+     * Returns false if [packageName] is in the immutable hard-blocked
+     * financial/wallet/password-manager set OR the user's editable blocklist.
      */
-    suspend fun checkPackageAllowed(packageName: String?): Boolean {
+    suspend fun checkPackageAllowed(packageName: String?, windowTitle: String = ""): Boolean {
+        if (UnifiedHandsSafetyGate.isHardBlockedApp(packageName, windowTitle)) {
+            return false
+        }
         if (packageName.isNullOrBlank()) return true
         val snapshot = currentSettings()
         return packageName !in snapshot.blocklist
     }
 
-    // ── Destructive verbs ────────────────────────────────────────────────
+    // ── Destructive verbs & unified hands gate ───────────────────────────
 
     suspend fun requiresConfirmation(method: String, text: String?): Boolean {
         if (text.isNullOrBlank()) return false
-        // Pre-0.4.0 only /tap_text and /type were gated — node-id taps
-        // slipped past because the gate never looked up the tapped
-        // node's text. Bailey 2026-04-15 hit this: after denying an
-        // SMS, the agent fell back to android_open_app + android_tap
-        // (by nodeId) on the Messages app's "Send" button, bypassing
-        // the verb modal. BridgeCommandHandler.extractDestructiveVerbText
-        // now resolves the node's text for /tap + /long_press too, and
-        // this method gates on any of the four paths as long as the
-        // caller supplies a text argument.
         if (method != "/tap_text" &&
             method != "/type" &&
             method != "/tap" &&
             method != "/long_press"
         ) return false
         val verbs = currentSettings().destructiveVerbs
-        if (verbs.isEmpty()) return false
-        return containsDestructiveVerb(text, verbs)
+        if (containsDestructiveVerb(text, verbs)) return true
+        val action = HandsAction(
+            kind = if (method == "/type") "type" else "click",
+            path = method,
+            controlLabel = if (method == "/type") "" else text,
+            typedText = if (method == "/type") text else "",
+        )
+        val classification = unifiedGate.classifyAction(
+            action = action,
+            userBlocklist = currentSettings().blocklist,
+            userDestructiveVerbs = verbs,
+        )
+        return classification.approvalClass != ActionApprovalClass.SAFE_AUTO
+    }
+
+    data class UnifiedGateOutcome(
+        val allowed: Boolean,
+        val evaluation: GateEvaluation,
+        val resolvedViaSingleAsk: Boolean = false,
+    )
+
+    /**
+     * Single unified confirmation entry point joining the local overlay modal,
+     * voice-matched spoken yes (for §7 everyday actions only), and remote gate
+     * proofs so the user is asked ONCE and nothing that requires confirmation
+     * ever stops requiring one.
+     */
+    suspend fun evaluateAndAwaitUnifiedGate(
+        action: HandsAction,
+        displayText: String? = null,
+    ): UnifiedGateOutcome {
+        val snapshot = currentSettings()
+        val evaluation = unifiedGate.evaluate(
+            action = action,
+            userBlocklist = snapshot.blocklist,
+            userDestructiveVerbs = snapshot.destructiveVerbs,
+        )
+        return when (evaluation.decision) {
+            GateDecisionKind.BLOCK -> UnifiedGateOutcome(
+                allowed = false,
+                evaluation = evaluation,
+            )
+            GateDecisionKind.ALLOW -> UnifiedGateOutcome(
+                allowed = true,
+                evaluation = evaluation,
+                resolvedViaSingleAsk = evaluation.consumedSingleAskProof,
+            )
+            GateDecisionKind.ASK_SPOKEN_OR_TAP,
+            GateDecisionKind.ASK_TAP_ONLY -> {
+                val safeDisplay = displayText ?: if (action.path == "/type" || action.kind == "type") {
+                    "Type text (${action.typedText.length} chars)"
+                } else {
+                    action.controlLabel.ifBlank { action.path }
+                }
+                val allowed = awaitConfirmationInternal(
+                    method = action.path.ifBlank { action.kind },
+                    text = safeDisplay,
+                    allowSpokenYes = evaluation.allowSpokenYes,
+                    approvalClass = evaluation.approvalClass,
+                    actionFingerprint = evaluation.fingerprint,
+                )
+                UnifiedGateOutcome(
+                    allowed = allowed,
+                    evaluation = evaluation,
+                )
+            }
+        }
     }
 
     /**
@@ -315,33 +376,66 @@ class BridgeSafetyManager(
      *
      * Fail-closed: if the SYSTEM_ALERT_WINDOW permission hasn't been
      * granted, or if the overlay host can't be reached for any reason, we
-     * return false and log a warning. Better a missed agent command than
-     * a silently-allowed destructive action.
+     * return false and log a warning.
      */
     suspend fun awaitConfirmation(method: String, text: String?): Boolean {
         val snapshot = currentSettings()
-        val timeoutMs = snapshot.confirmationTimeoutSeconds * 1000L
-        val requestId = nextRequestId.incrementAndGet()
-
         val matchedVerb = text?.let { firstMatchedVerb(it, snapshot.destructiveVerbs) }.orEmpty()
-
-        // "Don't ask again" short-circuit. If the user has previously
-        // allowed this verb with the trust checkbox ticked, skip the
-        // modal entirely and return allow. We intentionally only short-
-        // circuit when the matched verb is non-empty — routes like /call
-        // and /send_sms whose confirm text doesn't match any user verb
-        // (verb = "") always prompt so irreversible actions never bypass.
-        //
-        // This path is NOT consulted before the master blocklist or the
-        // master-disable toggle — both of those live in BridgeCommandHandler
-        // and fail earlier, so even a trusted verb can't slip through a
-        // blocklisted app or a disabled bridge.
-        if (matchedVerb.isNotBlank() &&
-            currentTrustedVerbs().contains(matchedVerb.lowercase())
-        ) {
-            Log.i(TAG, "awaitConfirmation: verb '$matchedVerb' is trusted — auto-allowing")
+        val action = HandsAction(
+            kind = when (method) {
+                "/type" -> "type"
+                "/send_sms" -> "sms"
+                "/call" -> "call"
+                "/share_media", "/send_mms" -> "share"
+                else -> "click"
+            },
+            path = method,
+            controlLabel = if (method == "/type") "" else text.orEmpty(),
+            typedText = if (method == "/type") text.orEmpty() else "",
+        )
+        val evaluation = unifiedGate.evaluate(
+            action = action,
+            userBlocklist = snapshot.blocklist,
+            userDestructiveVerbs = snapshot.destructiveVerbs,
+        )
+        if (evaluation.decision == GateDecisionKind.BLOCK) {
+            return false
+        }
+        if (evaluation.decision == GateDecisionKind.ALLOW && evaluation.consumedSingleAskProof) {
             return true
         }
+        val canUseTrustedBypass = matchedVerb.isNotBlank() &&
+            evaluation.approvalClass != ActionApprovalClass.TAP_ONLY_REQUIRED &&
+            !UnifiedHandsSafetyGate.isTapOnlyVerb(matchedVerb) &&
+            currentTrustedVerbs().contains(matchedVerb.lowercase())
+        if (canUseTrustedBypass) {
+            Log.i(TAG, "awaitConfirmation: non-high-consequence verb '$matchedVerb' trusted")
+            return true
+        }
+        return awaitConfirmationInternal(
+            method = method,
+            text = if (method == "/type") "Type text (${text?.length ?: 0} chars)" else text,
+            allowSpokenYes = evaluation.allowSpokenYes,
+            approvalClass = evaluation.approvalClass,
+            actionFingerprint = evaluation.fingerprint,
+        )
+    }
+
+    private suspend fun awaitConfirmationInternal(
+        method: String,
+        text: String?,
+        allowSpokenYes: Boolean,
+        approvalClass: ActionApprovalClass,
+        actionFingerprint: String,
+    ): Boolean {
+        if (unifiedGate.isHalted) return false
+        val snapshot = currentSettings()
+        val timeoutMs = snapshot.confirmationTimeoutSeconds * 1000L
+        val requestId = nextRequestId.incrementAndGet()
+        val matchedVerb = text?.let { firstMatchedVerb(it, snapshot.destructiveVerbs) }.orEmpty()
+        val canRememberTrust = matchedVerb.isNotBlank() &&
+            approvalClass != ActionApprovalClass.TAP_ONLY_REQUIRED &&
+            !UnifiedHandsSafetyGate.isTapOnlyVerb(matchedVerb)
 
         val deferred = CompletableDeferred<Boolean>()
         val pending = PendingConfirmation(
@@ -350,6 +444,10 @@ class BridgeSafetyManager(
             text = text.orEmpty(),
             verb = matchedVerb,
             deferred = deferred,
+            allowSpokenYes = allowSpokenYes,
+            canRememberTrust = canRememberTrust,
+            approvalClass = approvalClass,
+            actionFingerprint = actionFingerprint,
         )
         pendingConfirmations[requestId] = pending
 
@@ -360,19 +458,6 @@ class BridgeSafetyManager(
             return false
         }
 
-        // ComposeView creation + setContent inside BridgeStatusOverlay.showConfirmation
-        // must run on the Main thread. This awaitConfirmation call can originate
-        // from either the WSS-incoming BridgeCommandHandler path (already on Main
-        // via ChannelMultiplexer's dispatcher) OR from the in-process voice-intent
-        // local-dispatch path (Dispatchers.Default, via RealVoiceBridgeIntentHandler's
-        // own scope). Using Dispatchers.Main.immediate makes the first case a no-op
-        // and only schedules on Main for the second — one line handles both callers.
-        //
-        // Before this fix the off-thread call threw from ComposeView.setContent,
-        // the outer runCatching swallowed it, and the log message mislabelled the
-        // cause as "likely overlay permission missing" which sent debugging up a
-        // wrong tree (2026-04-15 on-device test with overlay permission granted
-        // but voice SMS still never showed the modal).
         val shown = runCatching {
             withContext(Dispatchers.Main.immediate) {
                 host.showConfirmation(pending) { resolution ->
@@ -399,6 +484,49 @@ class BridgeSafetyManager(
             pendingConfirmations.remove(requestId)
             false
         }
+    }
+
+    fun hasPendingConfirmation(): Boolean = pendingConfirmations.isNotEmpty()
+
+    /**
+     * Resolve an active confirmation modal via voice-matched spoken "yes".
+     * Refuses tap-only actions and unverified / non-owner voices.
+     */
+    fun resolveConfirmationBySpokenYes(
+        voiceMatchResult: com.hermesandroid.relay.wake.VoiceMatchResult?,
+    ): Boolean {
+        if (!com.hermesandroid.relay.wake.OnDeviceVoiceMatchGate.isOwnerVerifiedForSpokenApproval(
+                voiceMatchResult
+            )
+        ) {
+            return false
+        }
+        val candidate = pendingConfirmations.values.firstOrNull { it.allowSpokenYes } ?: return false
+        if (candidate.approvalClass != ActionApprovalClass.EVERYDAY_SPOKEN_YES) return false
+        ConfirmationOverlayHost.instance?.dismissConfirmation(candidate.id)
+        resolveConfirmation(candidate.id, allowed = true)
+        return true
+    }
+
+    fun denyActiveConfirmations(): Boolean {
+        val activeIds = pendingConfirmations.keys.toList()
+        if (activeIds.isEmpty()) return false
+        for (id in activeIds) {
+            ConfirmationOverlayHost.instance?.dismissConfirmation(id)
+            resolveConfirmation(id, allowed = false)
+        }
+        return true
+    }
+
+    /**
+     * Immediate offline emergency stop: halts the unified hands gate, denies
+     * and dismisses every in-flight confirmation modal, and revokes timed
+     * screen-control grants.
+     */
+    fun emergencyStop(reason: String = "emergency_stop") {
+        unifiedGate.emergencyStop(reason)
+        denyActiveConfirmations()
+        revokeTimedCapabilities()
     }
 
     /**
@@ -594,6 +722,11 @@ data class PendingConfirmation(
     val text: String,
     val verb: String,
     val deferred: CompletableDeferred<Boolean>,
+    val allowSpokenYes: Boolean = false,
+    val canRememberTrust: Boolean = verb.isNotBlank() &&
+        !UnifiedHandsSafetyGate.isTapOnlyVerb(verb),
+    val approvalClass: ActionApprovalClass = ActionApprovalClass.TAP_ONLY_REQUIRED,
+    val actionFingerprint: String = "",
 )
 
 /**

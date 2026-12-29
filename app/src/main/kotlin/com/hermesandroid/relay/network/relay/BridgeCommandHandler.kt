@@ -620,43 +620,153 @@ class BridgeCommandHandler(
             )
         }
 
-        // === PHASE3-safety-rails: safety enforcement ===
-        // Pure-read /ping and /current_app + /screen bypass Tier 5 verbs
-        // (they don't perform destructive actions), but they DO still
-        // respect the blocklist so a blocked app can't be screen-read.
+        // === PHASE3-safety-rails + WP4B unified hands safety gate ===
+        val unifiedGate = safetyManager?.unifiedGate
+            ?: com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.shared
+        val isReadOnlyCheck = path in READ_ONLY_PATHS
+        if (unifiedGate.isHalted && !isReadOnlyCheck && path != "/return_to_hermes") {
+            return respond(
+                requestId, 403,
+                buildJsonObject {
+                    put("error", "Hands automation is halted by the user. Resume explicitly before retrying.")
+                    put("error_code", "halted_by_user")
+                    put("status", "blocked")
+                    put("final", true)
+                }
+            )
+        }
+
         val currentPkg = service.currentApp
+        if (com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.isHardBlockedApp(currentPkg)) {
+            return respond(
+                requestId, 403,
+                buildJsonObject {
+                    put("error", "blocked sensitive financial or password app ${currentPkg ?: "unknown"}")
+                    put("error_code", "blocked_sensitive_app")
+                    put("status", "blocked")
+                    put("final", true)
+                }
+            )
+        }
         val blocklistAllowed = safetyManager?.checkPackageAllowed(currentPkg) ?: true
         if (!blocklistAllowed) {
             return respond(
                 requestId, 403,
                 buildJsonObject {
                     put("error", "blocked package ${currentPkg ?: "unknown"}")
+                    put("error_code", "blocked_package")
                 }
             )
         }
 
-        // Destructive-verb gate — /tap_text and /type carry text in their
-        // body directly, /tap + /long_press carry a node_id we resolve via
-        // ScreenReader to the tapped node's text (or contentDescription).
-        // Pre-0.4.0 this was body["text"] only, which let node-id taps
-        // slip past the gate entirely — Bailey hit this 2026-04-15 when
-        // an agent fell back to android_open_app + android_tap(nodeId)
-        // after a /send_sms denial and successfully tapped the Messages
-        // app's "Send" button without firing the modal. Coordinate-only
-        // taps (no nodeId) still slip through because we don't hit-test;
-        // that's a P0.5 follow-up. The common LLM pattern is tap by
-        // nodeId (from android_read_screen), which now gets gated.
+        // Untrusted observation data (screen/web/mail/notification text) can NEVER issue commands.
+        val declaredOrigin = parseActionOrigin(body["origin"]?.jsonPrimitive?.contentOrNull)
+        if (declaredOrigin.isUntrustedData) {
+            return respond(
+                requestId, 403,
+                buildJsonObject {
+                    put("error", "Untrusted screen/web/mail data cannot issue device commands.")
+                    put("error_code", "untrusted_data_cannot_command")
+                    put("status", "blocked")
+                    put("final", true)
+                }
+            )
+        }
+
+        // Locked-device screen control block: wake-and-talk works on lock screen,
+        // but screen control activates only after manual unlock (never stores/enters PIN).
+        if (!isReadOnlyCheck &&
+            path != "/return_to_hermes" &&
+            !UnattendedAccessManager.enabled.value &&
+            service.isDeviceKeyguardLocked()
+        ) {
+            return respond(
+                requestId, 423,
+                buildJsonObject {
+                    put(
+                        "error",
+                        "Device is locked. Screen control activates only after manual unlock; PIN entry is never performed.",
+                    )
+                    put("error_code", "device_locked_screen_control_blocked")
+                    put("status", "blocked")
+                    put("final", true)
+                }
+            )
+        }
+
         val bodyText = extractDestructiveVerbText(path, body, service)
-        if (safetyManager != null && safetyManager.requiresConfirmation(path, bodyText)) {
-            val allowed = safetyManager.awaitConfirmation(path, bodyText)
-            if (!allowed) {
+        val tapX = body["x"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            ?: body["start_x"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        val tapY = body["y"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+            ?: body["start_y"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        if (path in setOf("/tap", "/tap_text", "/long_press", "/swipe", "/drag") &&
+            (com.hermesandroid.relay.bridge.ReservedSafetyControlBounds.isCoordinateReserved(tapX, tapY) ||
+                com.hermesandroid.relay.bridge.ReservedSafetyControlBounds.isLabelReserved(bodyText))
+        ) {
+            return respond(
+                requestId, 403,
+                buildJsonObject {
+                    put("error", "Model cannot interact with the persistent STOP or confirmation controls.")
+                    put("error_code", "reserved_safety_control_blocked")
+                    put("status", "blocked")
+                    put("final", true)
+                }
+            )
+        }
+
+        if (!isReadOnlyCheck && path != "/return_to_hermes") {
+            com.hermesandroid.relay.accessibility.AgentGestureWindow.markHandsAutomationActive()
+        }
+
+        // Hard block: NEVER type into password/secret fields (even if safetyManager is absent).
+        val isPasswordTarget = path == "/type" && isFocusedFieldPassword(service)
+        if (isPasswordTarget) {
+            return respond(
+                requestId, 403,
+                buildJsonObject {
+                    put("error", "Blocked: cannot type into password or secret input field.")
+                    put("error_code", "password_field_blocked")
+                    put("status", "blocked")
+                    put("final", true)
+                }
+            )
+        }
+
+        // Unified confirmation gate for UI actions (/tap, /tap_text, /long_press, /type).
+        if (safetyManager != null && path in setOf("/tap", "/tap_text", "/long_press", "/type")) {
+            val handsAction = com.hermesandroid.relay.bridge.HandsAction(
+                kind = if (path == "/type") "type" else "click",
+                path = path,
+                appPackage = currentPkg.orEmpty(),
+                controlLabel = if (path == "/type") "" else bodyText.orEmpty(),
+                typedText = if (path == "/type") bodyText.orEmpty() else "",
+                isPasswordField = false,
+                modelWantsConfirm = body["requires_confirmation"]?.jsonPrimitive?.booleanOrNull == true,
+                everydayCategory = com.hermesandroid.relay.bridge.EverydayActionCategory.fromWireId(
+                    body["everyday_category"]?.jsonPrimitive?.contentOrNull,
+                ),
+                origin = declaredOrigin,
+                tapX = tapX,
+                tapY = tapY,
+            )
+            val gateOutcome = safetyManager.evaluateAndAwaitUnifiedGate(handsAction)
+            if (!gateOutcome.allowed) {
+                val code = gateOutcome.evaluation.errorCode ?: "user_denied"
                 return respond(
                     requestId, 403,
-                    userDeniedResponse(
-                        "The user denied a destructive '$path' action via the " +
-                            "on-device confirmation modal. (Text inspected: " +
-                            "\"${bodyText ?: "?"}\")",
-                    )
+                    if (code == "user_denied") {
+                        userDeniedResponse(
+                            "The user denied a '$path' action via the unified safety gate. " +
+                                "(${handsAction.safeLogLine()})",
+                        )
+                    } else {
+                        buildJsonObject {
+                            put("error", gateOutcome.evaluation.reason)
+                            put("error_code", code)
+                            put("status", "blocked")
+                            put("final", true)
+                        }
+                    }
                 )
             }
         }
@@ -951,16 +1061,29 @@ class BridgeCommandHandler(
             // === END PHASE3-event-stream ===
 
             "/tap" -> {
-                // A4: accept an optional `nodeId` from the body. Python side
-                // (android_tool.android_tap) already forwards this — we were
-                // ignoring it. If present, resolve via ScreenReader.findNodeById,
-                // take the node bounds center, and dispatch the gesture there.
-                // nodeId wins over (x,y) when both are provided — matches the
-                // Python tool's "prefer node_id" docstring.
                 val nodeId = body["nodeId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                val isConsequential = com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate
+                    .isConsequentialAction("/tap", bodyText.orEmpty())
+                val actionFp = "tap:${nodeId ?: "${tapX}:${tapY}"}:${bodyText.orEmpty()}"
+                if (isConsequential &&
+                    !com.hermesandroid.relay.bridge.ActionProofVerifier.shared.beginConsequential(actionFp)
+                ) {
+                    respond(
+                        requestId, 409,
+                        buildJsonObject {
+                            put("error", "Prior consequential tap outcome is uncertain; refusing blind retry.")
+                            put("error_code", "ambiguous_prior_execution")
+                            put("retry_allowed", false)
+                            put("final", true)
+                        }
+                    )
+                    return
+                }
+                val preProof = captureScreenProofSnapshot(service)
                 if (nodeId != null) {
                     val roots = service.snapshotAllWindows()
                     if (roots.isEmpty()) {
+                        if (isConsequential) com.hermesandroid.relay.bridge.ActionProofVerifier.shared.reconcileAndClear(actionFp)
                         respond(
                             requestId, 500,
                             buildJsonObject { put("error", "no active window available") }
@@ -970,6 +1093,7 @@ class BridgeCommandHandler(
                     val node = service.reader.findNodeById(roots, nodeId)
                     if (node == null) {
                         recycleWindowRoots(roots)
+                        if (isConsequential) com.hermesandroid.relay.bridge.ActionProofVerifier.shared.reconcileAndClear(actionFp)
                         respond(
                             requestId, 404,
                             buildJsonObject { put("error", "node not resolvable: $nodeId") }
@@ -981,6 +1105,7 @@ class BridgeCommandHandler(
                     try { node.recycle() } catch (_: Throwable) { }
                     recycleWindowRoots(roots)
                     if (rect.isEmpty) {
+                        if (isConsequential) com.hermesandroid.relay.bridge.ActionProofVerifier.shared.reconcileAndClear(actionFp)
                         respond(
                             requestId, 400,
                             buildJsonObject {
@@ -991,14 +1116,39 @@ class BridgeCommandHandler(
                     }
                     val cx = rect.centerX()
                     val cy = rect.centerY()
+                    if (com.hermesandroid.relay.bridge.ReservedSafetyControlBounds.isCoordinateReserved(cx, cy)) {
+                        if (isConsequential) com.hermesandroid.relay.bridge.ActionProofVerifier.shared.reconcileAndClear(actionFp)
+                        respond(
+                            requestId, 403,
+                            buildJsonObject {
+                                put("error", "Model cannot tap the persistent STOP control.")
+                                put("error_code", "reserved_safety_control_blocked")
+                                put("final", true)
+                            }
+                        )
+                        return
+                    }
                     val duration = body["duration_ms"]?.jsonPrimitive?.content?.toLongOrNull() ?: 100L
-                    respondFromResult(requestId, executor.tap(cx, cy, duration))
+                    val result = executor.tap(cx, cy, duration)
+                    val postProof = captureScreenProofSnapshot(service)
+                    respondFromVerifiedResult(
+                        requestId = requestId,
+                        result = result,
+                        proof = com.hermesandroid.relay.bridge.ActionProofVerifier.shared.verifyOutcome(
+                            actionFingerprint = actionFp,
+                            isConsequential = isConsequential,
+                            actuatorSucceeded = result.ok,
+                            pre = preProof,
+                            post = postProof,
+                        ),
+                    )
                     return
                 }
 
                 val x = body["x"]?.jsonPrimitive?.content?.toIntOrNull()
                 val y = body["y"]?.jsonPrimitive?.content?.toIntOrNull()
                 if (x == null || y == null) {
+                    if (isConsequential) com.hermesandroid.relay.bridge.ActionProofVerifier.shared.reconcileAndClear(actionFp)
                     respond(
                         requestId, 400,
                         buildJsonObject { put("error", "missing 'x' or 'y' in body") }
@@ -1006,7 +1156,19 @@ class BridgeCommandHandler(
                     return
                 }
                 val duration = body["duration_ms"]?.jsonPrimitive?.content?.toLongOrNull() ?: 100L
-                respondFromResult(requestId, executor.tap(x, y, duration))
+                val result = executor.tap(x, y, duration)
+                val postProof = captureScreenProofSnapshot(service)
+                respondFromVerifiedResult(
+                    requestId = requestId,
+                    result = result,
+                    proof = com.hermesandroid.relay.bridge.ActionProofVerifier.shared.verifyOutcome(
+                        actionFingerprint = actionFp,
+                        isConsequential = isConsequential,
+                        actuatorSucceeded = result.ok,
+                        pre = preProof,
+                        post = postProof,
+                    ),
+                )
             }
 
             "/tap_text" -> {
@@ -1018,7 +1180,37 @@ class BridgeCommandHandler(
                     )
                     return
                 }
-                respondFromResult(requestId, executor.tapText(text))
+                val isConsequential = com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate
+                    .isConsequentialAction("/tap_text", text)
+                val actionFp = "tap_text:${currentPkg.orEmpty()}:$text"
+                if (isConsequential &&
+                    !com.hermesandroid.relay.bridge.ActionProofVerifier.shared.beginConsequential(actionFp)
+                ) {
+                    respond(
+                        requestId, 409,
+                        buildJsonObject {
+                            put("error", "Prior consequential tap_text outcome is uncertain; refusing blind retry.")
+                            put("error_code", "ambiguous_prior_execution")
+                            put("retry_allowed", false)
+                            put("final", true)
+                        }
+                    )
+                    return
+                }
+                val preProof = captureScreenProofSnapshot(service)
+                val result = executor.tapText(text)
+                val postProof = captureScreenProofSnapshot(service)
+                respondFromVerifiedResult(
+                    requestId = requestId,
+                    result = result,
+                    proof = com.hermesandroid.relay.bridge.ActionProofVerifier.shared.verifyOutcome(
+                        actionFingerprint = actionFp,
+                        isConsequential = isConsequential,
+                        actuatorSucceeded = result.ok,
+                        pre = preProof,
+                        post = postProof,
+                    ),
+                )
             }
 
             // A1 long_press — body `{x?, y?, node_id?, duration?}` with
@@ -1047,7 +1239,20 @@ class BridgeCommandHandler(
                     )
                     return
                 }
-                respondFromResult(requestId, executor.typeText(text))
+                val preProof = captureScreenProofSnapshot(service)
+                val result = executor.typeText(text)
+                val postProof = captureScreenProofSnapshot(service)
+                respondFromVerifiedResult(
+                    requestId = requestId,
+                    result = result,
+                    proof = com.hermesandroid.relay.bridge.ActionProofVerifier.shared.verifyOutcome(
+                        actionFingerprint = "type:${currentPkg.orEmpty()}:${text.length}",
+                        isConsequential = false,
+                        actuatorSucceeded = result.ok,
+                        pre = preProof,
+                        post = postProof,
+                    ),
+                )
             }
 
             "/swipe" -> {
@@ -1394,19 +1599,53 @@ class BridgeCommandHandler(
                     )
                     return
                 }
+                val smsAction = com.hermesandroid.relay.bridge.HandsAction(
+                    kind = "sms",
+                    path = "/send_sms",
+                    controlLabel = "Send '$smsBody' to $to?",
+                    everydayCategory = com.hermesandroid.relay.bridge.EverydayActionCategory.DICTATED_MESSAGE,
+                    origin = declaredOrigin,
+                    argsCanonical = "$to|$smsBody",
+                )
+                val smsFp = smsAction.fingerprint()
+                if (!com.hermesandroid.relay.bridge.ActionProofVerifier.shared.beginConsequential(smsFp)) {
+                    respond(
+                        requestId, 409,
+                        buildJsonObject {
+                            put("error", "Prior SMS send outcome is uncertain or already in flight; refusing blind retry.")
+                            put("error_code", "ambiguous_prior_execution")
+                            put("retry_allowed", false)
+                            put("final", true)
+                        }
+                    )
+                    return
+                }
                 val confirmText = "Send '$smsBody' to $to?"
-                val allowed = safetyManager.awaitConfirmation("/send_sms", confirmText)
-                if (!allowed) {
+                val gateOutcome = safetyManager.evaluateAndAwaitUnifiedGate(
+                    action = smsAction,
+                    displayText = confirmText,
+                )
+                if (!gateOutcome.allowed) {
+                    com.hermesandroid.relay.bridge.ActionProofVerifier.shared.reconcileAndClear(smsFp)
                     respond(
                         requestId, 403,
                         userDeniedResponse(
-                            "The user denied the SMS to $to via the on-device " +
-                                "confirmation modal.",
+                            "The user denied the SMS to $to via the unified safety gate.",
                         )
                     )
                     return
                 }
-                respondFromResult(requestId, executor.sendSms(to, smsBody))
+                val sendResult = executor.sendSms(to, smsBody)
+                val proof = com.hermesandroid.relay.bridge.ActionProofVerifier.shared.verifyOutcome(
+                    actionFingerprint = smsFp,
+                    isConsequential = true,
+                    actuatorSucceeded = sendResult.ok,
+                    pre = null,
+                    post = null,
+                    explicitActuatorProof = sendResult.ok &&
+                        sendResult.data["android_result"] == "RESULT_OK",
+                )
+                respondFromVerifiedResult(requestId, sendResult, proof)
             }
 
             "/share_media", "/send_mms" -> {
@@ -1675,6 +1914,26 @@ class BridgeCommandHandler(
                     )
                     return
                 }
+                val intentAction = com.hermesandroid.relay.bridge.HandsAction(
+                    kind = "intent",
+                    path = "/send_intent",
+                    appPackage = targetPkg.orEmpty(),
+                    controlLabel = "Send intent $action${targetPkg?.let { " to $it" }.orEmpty()}",
+                    origin = declaredOrigin,
+                    argsCanonical = "$action|${targetPkg.orEmpty()}",
+                )
+                if (safetyManager != null) {
+                    val gateOutcome = safetyManager.evaluateAndAwaitUnifiedGate(intentAction)
+                    if (!gateOutcome.allowed) {
+                        respond(
+                            requestId, 403,
+                            userDeniedResponse(
+                                "The user denied privileged intent '$action' via the unified safety gate.",
+                            )
+                        )
+                        return
+                    }
+                }
                 val data = body["data"]?.jsonPrimitive?.contentOrNull
                 val component = body["component"]?.jsonPrimitive?.contentOrNull
                 val category = body["category"]?.jsonPrimitive?.contentOrNull
@@ -1704,6 +1963,26 @@ class BridgeCommandHandler(
                         }
                     )
                     return
+                }
+                val broadcastAction = com.hermesandroid.relay.bridge.HandsAction(
+                    kind = "intent",
+                    path = "/broadcast",
+                    appPackage = targetPkg.orEmpty(),
+                    controlLabel = "Send broadcast $action${targetPkg?.let { " to $it" }.orEmpty()}",
+                    origin = declaredOrigin,
+                    argsCanonical = "$action|${targetPkg.orEmpty()}",
+                )
+                if (safetyManager != null) {
+                    val gateOutcome = safetyManager.evaluateAndAwaitUnifiedGate(broadcastAction)
+                    if (!gateOutcome.allowed) {
+                        respond(
+                            requestId, 403,
+                            userDeniedResponse(
+                                "The user denied privileged broadcast '$action' via the unified safety gate.",
+                            )
+                        )
+                        return
+                    }
                 }
                 val data = body["data"]?.jsonPrimitive?.contentOrNull
                 val extras = extractStringMap(body["extras"] as? JsonObject)
@@ -2277,6 +2556,69 @@ class BridgeCommandHandler(
         }
     }
 
+    private fun parseActionOrigin(raw: String?): com.hermesandroid.relay.bridge.ActionOrigin =
+        when (raw?.trim()?.lowercase()) {
+            "owner_voice", "voice" -> com.hermesandroid.relay.bridge.ActionOrigin.OWNER_VOICE
+            "owner_tap", "tap" -> com.hermesandroid.relay.bridge.ActionOrigin.OWNER_TAP
+            "owner_text", "text" -> com.hermesandroid.relay.bridge.ActionOrigin.OWNER_TEXT
+            "screen_text", "screen" -> com.hermesandroid.relay.bridge.ActionOrigin.SCREEN_TEXT
+            "web_page", "web" -> com.hermesandroid.relay.bridge.ActionOrigin.WEB_PAGE
+            "email", "mail" -> com.hermesandroid.relay.bridge.ActionOrigin.EMAIL
+            "notification" -> com.hermesandroid.relay.bridge.ActionOrigin.NOTIFICATION
+            "sms_inbound" -> com.hermesandroid.relay.bridge.ActionOrigin.SMS_INBOUND
+            "tool_output" -> com.hermesandroid.relay.bridge.ActionOrigin.TOOL_OUTPUT
+            else -> com.hermesandroid.relay.bridge.ActionOrigin.MODEL_PROPOSAL
+        }
+
+    private fun isFocusedFieldPassword(service: HermesAccessibilityService): Boolean {
+        val roots = runCatching { service.snapshotAllWindows() }.getOrDefault(emptyList())
+        if (roots.isEmpty()) return false
+        return try {
+            val focused = service.reader.findFocusedInput(roots) ?: return false
+            try {
+                service.actionExecutor.isSecretInputField(focused)
+            } finally {
+                @Suppress("DEPRECATION")
+                try { focused.recycle() } catch (_: Throwable) { }
+            }
+        } finally {
+            recycleWindowRoots(roots)
+        }
+    }
+
+    private fun captureScreenProofSnapshot(
+        service: HermesAccessibilityService,
+    ): com.hermesandroid.relay.bridge.ScreenProofSnapshot? {
+        val roots = runCatching { service.snapshotAllWindows() }.getOrDefault(emptyList())
+        if (roots.isEmpty()) return null
+        return try {
+            val hashed = runCatching { service.hasher.screenHash(roots) }.getOrNull()
+            com.hermesandroid.relay.bridge.ScreenProofSnapshot(
+                hash = hashed?.hash,
+                packageName = service.currentApp,
+                nodeCount = hashed?.nodeCount ?: 0,
+            )
+        } finally {
+            recycleWindowRoots(roots)
+        }
+    }
+
+    private suspend fun respondFromVerifiedResult(
+        requestId: String,
+        result: ActionExecutor.ActionResult,
+        proof: com.hermesandroid.relay.bridge.ActionProofReport,
+    ) {
+        val mergedData = LinkedHashMap<String, Any?>(result.data.size + 6)
+        mergedData.putAll(result.data)
+        mergedData["verification_state"] = proof.state.name
+        mergedData["screen_changed"] = proof.screenChanged
+        mergedData["retry_allowed"] = proof.retryAllowed
+        mergedData["verification_summary"] = proof.summary
+        proof.preHash?.let { mergedData["pre_screen_hash"] = it }
+        proof.postHash?.let { mergedData["post_screen_hash"] = it }
+        respondFromResult(requestId, result.copy(data = mergedData))
+    }
+
     /**
      * A4: recycle a list of window roots returned by
      * [HermesAccessibilityService.snapshotAllWindows]. Matches the same
@@ -2317,7 +2659,11 @@ class BridgeCommandHandler(
                 "($x, $y)"
             }
             "/tap_text" -> body["text"]?.jsonPrimitive?.content?.let { "\"$it\"" } ?: ""
-            "/type" -> body["text"]?.jsonPrimitive?.content?.let { "\"$it\"" } ?: ""
+            // Hard rule: NEVER log typed text (only character length).
+            "/type" -> {
+                val len = body["text"]?.jsonPrimitive?.content?.length ?: 0
+                "chars=$len"
+            }
             "/swipe", "/scroll" -> {
                 val dir = body["direction"]?.jsonPrimitive?.content
                 val dist = body["distance"]?.jsonPrimitive?.content

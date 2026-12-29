@@ -7,12 +7,33 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 
+data class WakePhraseMatch(
+    val phrase: String,
+    val keywordTag: String,
+    val targetPersona: String?,
+)
+
 interface WakeWordDetector : AutoCloseable {
     /**
      * Accept a 16 kHz mono PCM16 frame. Returns true when sherpa emits a
-     * completed match for the configured phrase.
+     * completed match for an enabled phrase.
      */
     fun accept(samples: ShortArray, count: Int): Boolean
+
+    /**
+     * Accept a 16 kHz mono PCM16 frame and return the matched wake phrase
+     * metadata, or null when no enabled wake phrase completed on this frame.
+     */
+    fun acceptWithMatch(samples: ShortArray, count: Int): WakePhraseMatch? =
+        if (accept(samples, count)) {
+            WakePhraseMatch(
+                phrase = DEFAULT_WAKE_PHRASE,
+                keywordTag = WakePhrase.HEY_HERMES.keywordTag,
+                targetPersona = null,
+            )
+        } else {
+            null
+        }
 }
 
 fun interface WakeWordDetectorFactory {
@@ -34,18 +55,34 @@ object WakeWordTuning {
      */
     fun trailingBlanks(confirmationFrames: Int): Int = confirmationFrames.coerceIn(1, 5)
 
-    fun matchesConfiguredPhrase(keyword: String): Boolean =
-        keyword
-            .replace('_', ' ')
-            .trim()
-            .replace(Regex("\\s+"), " ")
-            .equals(DEFAULT_WAKE_PHRASE, ignoreCase = true)
+    fun matchWakePhrase(
+        keyword: String,
+        enabledPhrases: Set<String> = DEFAULT_ENABLED_WAKE_PHRASES,
+    ): WakePhraseMatch? {
+        val candidate = WakePhrase.fromPhraseOrTag(keyword) ?: return null
+        val isEnabled = enabledPhrases.any { configured ->
+            configured.equals(candidate.displayPhrase, ignoreCase = true) ||
+                configured.equals(candidate.keywordTag, ignoreCase = true)
+        }
+        if (!isEnabled) return null
+        return WakePhraseMatch(
+            phrase = candidate.displayPhrase,
+            keywordTag = candidate.keywordTag,
+            targetPersona = candidate.targetPersona,
+        )
+    }
+
+    fun matchesConfiguredPhrase(
+        keyword: String,
+        enabledPhrases: Set<String> = DEFAULT_ENABLED_WAKE_PHRASES,
+    ): Boolean = matchWakePhrase(keyword, enabledPhrases) != null
 }
 
 class SherpaWakeWordDetector(
     files: WakeWordModelFiles,
     sensitivity: Float,
     confirmationFrames: Int,
+    private val enabledPhrases: Set<String> = DEFAULT_ENABLED_WAKE_PHRASES,
 ) : WakeWordDetector {
     private val spotter = KeywordSpotter(
         config = KeywordSpotterConfig(
@@ -70,28 +107,37 @@ class SherpaWakeWordDetector(
     private val stream: OnlineStream = spotter.createStream()
     private var normalizedSamples = FloatArray(0)
     private var closed = false
+    @Volatile
+    var lastMatch: WakePhraseMatch? = null
+        private set
 
-    override fun accept(samples: ShortArray, count: Int): Boolean {
-        if (closed || count <= 0) return false
+    override fun accept(samples: ShortArray, count: Int): Boolean =
+        acceptWithMatch(samples, count) != null
+
+    override fun acceptWithMatch(samples: ShortArray, count: Int): WakePhraseMatch? {
+        if (closed || count <= 0) return null
         if (normalizedSamples.size != count) normalizedSamples = FloatArray(count)
         for (index in 0 until count) {
             normalizedSamples[index] = samples[index] / 32768.0f
         }
         stream.acceptWaveform(normalizedSamples, sampleRate = 16_000)
-        var detected = false
+        var matched: WakePhraseMatch? = null
         while (spotter.isReady(stream)) {
             spotter.decode(stream)
             val keyword = spotter.getResult(stream).keyword
             if (keyword.isNotBlank()) {
-                detected = WakeWordTuning.matchesConfiguredPhrase(keyword)
+                matched = WakeWordTuning.matchWakePhrase(keyword, enabledPhrases)
                 // sherpa's KWS contract requires reset immediately after any
                 // completed keyword result. Without it the completed result
                 // remains attached to the stream and later frames are stale.
                 spotter.reset(stream)
-                if (detected) break
+                if (matched != null) {
+                    lastMatch = matched
+                    break
+                }
             }
         }
-        return detected
+        return matched
     }
 
     override fun close() {

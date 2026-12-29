@@ -338,6 +338,41 @@ class BridgeStatusReporter(
                     )
                 })
 
+                val deviceLocked = HermesAccessibilityService.instance?.isDeviceKeyguardLocked()
+                    ?: false
+                val haltedByUser = com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.shared.isHalted
+                val smsGranted = runCatching {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.SEND_SMS,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+                val callGranted = runCatching {
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.CALL_PHONE,
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                }.getOrDefault(false)
+                val phoneConnectSnapshot = com.hermesandroid.relay.bridge.PhoneConnectRegistry.stateMachine
+                    .updateCapabilities(
+                        isSideload = deviceControlSupported,
+                        notificationListenerGranted = notificationListenerGranted,
+                        smsPermissionGranted = smsGranted,
+                        callPermissionGranted = callGranted,
+                        accessibilityConnected = accessibilityGranted,
+                        masterToggleEnabled = masterEnabled,
+                        deviceLocked = deviceLocked,
+                        haltedByUser = haltedByUser,
+                    )
+                put("phone_connect", phoneConnectSnapshot.toWireJson())
+                put("hands_gate", buildJsonObject {
+                    put("halted", haltedByUser)
+                    com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.shared.haltState.value.reason
+                        ?.let { put("halt_reason", it) }
+                    put("device_locked", deviceLocked)
+                    put("pin_entry_allowed", false)
+                })
+
                 // ── Legacy top-level fields (backwards compat) ────────
                 // Kept so pre-phase3-status consumers still see the
                 // same fields they're already parsing. New consumers

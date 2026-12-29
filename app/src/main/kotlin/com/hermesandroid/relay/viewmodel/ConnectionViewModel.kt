@@ -4461,6 +4461,55 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
         }
         bridgeStatusReporter.start()
 
+        // Read-only Phone Connect mirror: tracks persistent Tailscale pairing
+        // and connected/reconnecting/disconnected state without modifying any
+        // auth or session persistence behavior.
+        viewModelScope.launch {
+            authState.collect { state ->
+                val endpoint = connectionManager.activeRelayEndpoint.value
+                val endpointUrl = endpoint?.pluginProxyRoutesOrNull()?.relayWebSocketUrl
+                    ?: endpoint?.relay?.url
+                when (state) {
+                    is AuthState.Paired -> {
+                        val deviceId = runCatching { authManager.getOrCreateDeviceId() }
+                            .getOrNull()
+                            ?: "paired-device"
+                        com.hermesandroid.relay.bridge.PhoneConnectRegistry.stateMachine
+                            .onPairingCompleted(
+                                deviceId = deviceId,
+                                endpointUrl = endpointUrl,
+                                isTailscale = tailscaleDetector.isTailscaleDetected.value ||
+                                    com.hermesandroid.relay.bridge.PhoneConnectStateMachine
+                                        .isTailscaleEndpoint(endpointUrl),
+                            )
+                    }
+                    AuthState.Unpaired -> {
+                        com.hermesandroid.relay.bridge.PhoneConnectRegistry.stateMachine
+                            .onPairingCleared()
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                relayConnectionState,
+                tailscaleDetector.isTailscaleDetected,
+                connectionManager.activeRelayEndpoint,
+            ) { connState, tsDetected, endpoint ->
+                val url = endpoint?.pluginProxyRoutesOrNull()?.relayWebSocketUrl
+                    ?: endpoint?.relay?.url
+                Triple(connState, tsDetected, url)
+            }.collect { (connState, tsDetected, url) ->
+                com.hermesandroid.relay.bridge.PhoneConnectRegistry.stateMachine
+                    .onTransportStateChanged(
+                        connectionState = connState,
+                        tailscaleActive = tsDetected,
+                        endpointUrl = url,
+                    )
+            }
+        }
+
         // === Proactive (agent → phone) wiring ===
         // Inbound `phone.message` → notification handler.
         multiplexer.registerHandler("proactive") { envelope ->

@@ -3409,6 +3409,48 @@ class VoiceViewModel(application: Application) : AndroidViewModel(application) {
         }
         // === END PHASE3-voice-cancel-midcountdown ===
 
+        // Unified hands safety gate: resolve spoken "yes"/"no" for pending
+        // everyday owner-ordered actions using the latest on-device voice-match
+        // verdict (never approving tap-only actions or unverified speakers).
+        if (bridgeHandler != null && (
+                bridgeHandler.hasPendingDestructive() ||
+                    com.hermesandroid.relay.bridge.BridgeSafetyManager.peek()?.hasPendingConfirmation() == true
+            )
+        ) {
+            val spokenResolution = try {
+                bridgeHandler.tryResolveSpokenApproval(
+                    transcribedText = userText,
+                    voiceMatchResult = com.hermesandroid.relay.wake.DefaultVoiceMatchRegistry.lastResult.value,
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "spoken approval resolution failed: ${e.message}")
+                null
+            }
+            if (spokenResolution is IntentResult.Handled) {
+                val confirmation = spokenResolution.spokenConfirmation
+                if (confirmation != null) {
+                    _uiState.update {
+                        it.copy(
+                            state = VoiceState.Speaking,
+                            outputAudioActive = false,
+                            responseText = confirmation,
+                            destructiveCountdown = null,
+                        )
+                    }
+                    enqueueSentenceForTts(confirmation, immediate = true)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            state = VoiceState.Idle,
+                            outputAudioActive = false,
+                            destructiveCountdown = null,
+                        )
+                    }
+                }
+                return
+            }
+        }
+
         if (bridgeHandler != null) {
             try {
                 val result = bridgeHandler.tryHandle(userText)

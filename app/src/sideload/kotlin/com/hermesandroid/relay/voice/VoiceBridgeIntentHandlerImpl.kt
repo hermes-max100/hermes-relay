@@ -143,37 +143,45 @@ internal class RealVoiceBridgeIntentHandler(
      *  touching the caller's scope. Replaced on each new tryHandle. */
     private val ownScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
-    /** The in-flight confirmation countdown, if any. */
+    private data class PendingUnifiedVoiceAction(
+        val label: String,
+        val action: com.hermesandroid.relay.bridge.HandsAction,
+        val envelope: Envelope,
+        val androidToolName: String?,
+        val androidToolArgsJson: String,
+        val createdAtMs: Long = System.currentTimeMillis(),
+    )
+
+    /** The in-flight confirmation timeout job, if any. */
     @Volatile
     private var pendingJob: Job? = null
+
+    @Volatile
+    private var pendingUnifiedAction: PendingUnifiedVoiceAction? = null
 
     override suspend fun tryHandle(transcribedText: String): IntentResult {
         val intent = VoiceIntentClassifier.classify(transcribedText)
             ?: return IntentResult.NotApplicable
 
-        // Drop any stale pending action before queueing a new one. Normally
-        // the voice state machine won't allow concurrent tries, but belt
-        // and braces.
-        pendingJob?.cancel()
-        pendingJob = null
+        if (intent is VoiceIntent.EmergencyStop) {
+            cancelPending()
+            com.hermesandroid.relay.bridge.BridgeSafetyManager.peek()
+                ?.emergencyStop("spoken_stop_everything")
+                ?: com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.shared
+                    .emergencyStop("spoken_stop_everything")
+            return IntentResult.Handled(
+                intentLabel = "Stop Everything",
+                spokenConfirmation = "Stopped all hands actions.",
+                requiresConfirmation = false,
+                details = mapOf("halted" to "true"),
+            )
+        }
+
+        // Drop any stale pending action before queueing a new one.
+        cancelPending()
 
         return when (intent) {
-            // C4: resolve the contact name → phone number locally before
-            // building the envelope. The pre-C4 implementation passed the
-            // raw name (e.g. "Sam") as the `to` field, which the phone-side
-            // /send_sms handler rejected because the `to` argument has to
-            // pass a phone-number-shape regex. By resolving here we hand
-            // the bridge a ready-to-dial number while keeping the safety
-            // modal in the loop (BridgeCommandHandler still gates /send_sms
-            // through the destructive-verb confirmation).
             is VoiceIntent.SendSms -> {
-                // Pre-flight SMS permission check — if SEND_SMS isn't granted
-                // we'd burn through the 5s confirmation window + safety modal
-                // and then silently fail inside executor.sendSms. Better to
-                // skip dispatch entirely and speak an actionable message. The
-                // LLM tool-calling path hits the same permission check in
-                // ActionExecutor.sendSms (line 1414) — this is just moving the
-                // voice-local check earlier to avoid the dead countdown.
                 val smsPermission = checkSmsPermission()
                 if (smsPermission != null) {
                     IntentResult.Handled(
@@ -187,19 +195,20 @@ internal class RealVoiceBridgeIntentHandler(
                         ),
                     )
                 } else if (looksLikePhoneNumber(intent.contact)) {
-                    // Phone-number literal bypass: "text +1 555 123 4567
-                    // saying hi" shouldn't try to look up a contact named
-                    // "+1 555 123 4567". Normalize whitespace + separators
-                    // so the /send_sms route's shape-regex accepts the
-                    // number, then dispatch straight to the destructive
-                    // countdown path. The chat trace still renders cleanly
-                    // because `contact` and `resolvedNumber` are both set
-                    // in the details map.
                     val normalized = normalizePhoneNumber(intent.contact)
-                    handleDestructive(
+                    val smsAction = com.hermesandroid.relay.bridge.HandsAction(
+                        kind = "sms",
+                        path = "/send_sms",
+                        controlLabel = "Send '${intent.body}' to $normalized?",
+                        everydayCategory = com.hermesandroid.relay.bridge.EverydayActionCategory.DICTATED_MESSAGE,
+                        origin = com.hermesandroid.relay.bridge.ActionOrigin.OWNER_VOICE,
+                        argsCanonical = "$normalized|${intent.body}",
+                    )
+                    handleUnifiedSpokenOrTap(
                         label = "Send SMS",
-                        spokenConfirmation = "About to text ${intent.contact}: " +
-                            "${intent.body}. Say cancel to stop.",
+                        spokenConfirmation = "Send text to ${intent.contact}: " +
+                            "${intent.body}. Say yes to send, or cancel to stop.",
+                        action = smsAction,
                         envelope = buildSmsEnvelope(intent, normalized),
                         details = mapOf(
                             "contact" to intent.contact,
@@ -215,15 +224,6 @@ internal class RealVoiceBridgeIntentHandler(
                 } else {
                     when (val resolution = resolveContactPhone(intent.contact)) {
                         is ContactResolution.Found -> {
-                            // Multi-match disambiguation hint: when the
-                            // search hit more than one contact AND the
-                            // name we picked isn't a case-insensitive
-                            // exact match for the query, prepend a short
-                            // "Found N contacts…" sentence so the user
-                            // knows we had to choose. Single matches and
-                            // exact-name matches speak the original
-                            // preview as-is. Full multi-turn picker is
-                            // Wave 3 (deferred).
                             val exactMatch = resolution.matchedName
                                 .equals(intent.contact, ignoreCase = true)
                             val ambiguous = resolution.totalMatches > 1 && !exactMatch
@@ -233,16 +233,6 @@ internal class RealVoiceBridgeIntentHandler(
                             } else {
                                 ""
                             }
-                            // Multi-phone hint: when the selected contact
-                            // has more than one phone on record we say
-                            // "their Mobile" / "their Work" so the user
-                            // hears which number got picked. Matters for
-                            // the Galaxy Watch vs mobile case Bailey hit
-                            // 2026-04-15 where the Watch entry came first
-                            // in insertion order and got auto-selected
-                            // silently — the user couldn't tell from the
-                            // spoken preview which number the SMS was
-                            // actually going to.
                             val phoneQualifier = if (resolution.totalPhones > 1) {
                                 val label = resolution.phoneLabel.takeIf { it.isNotBlank() }
                                     ?: resolution.phoneType.replaceFirstChar { it.uppercase() }
@@ -250,11 +240,20 @@ internal class RealVoiceBridgeIntentHandler(
                             } else {
                                 ""
                             }
-                            handleDestructive(
+                            val smsAction = com.hermesandroid.relay.bridge.HandsAction(
+                                kind = "sms",
+                                path = "/send_sms",
+                                controlLabel = "Send '${intent.body}' to ${resolution.number}?",
+                                everydayCategory = com.hermesandroid.relay.bridge.EverydayActionCategory.DICTATED_MESSAGE,
+                                origin = com.hermesandroid.relay.bridge.ActionOrigin.OWNER_VOICE,
+                                argsCanonical = "${resolution.number}|${intent.body}",
+                            )
+                            handleUnifiedSpokenOrTap(
                                 label = "Send SMS",
                                 spokenConfirmation = disambiguationPrefix +
-                                    "About to text ${resolution.matchedName}$phoneQualifier at " +
-                                    "${resolution.number}: ${intent.body}. Say cancel to stop.",
+                                    "Send text to ${resolution.matchedName}$phoneQualifier at " +
+                                    "${resolution.number}: ${intent.body}. Say yes to send, or cancel to stop.",
+                                action = smsAction,
                                 envelope = buildSmsEnvelope(intent, resolution.number),
                                 details = mapOf(
                                     "contact" to intent.contact,
@@ -328,13 +327,6 @@ internal class RealVoiceBridgeIntentHandler(
                     }
                 }
             }
-            // H5: resolve the human app name → Android package name locally
-            // before dispatching. Pre-H5 we passed the raw name (e.g.
-            // "Spotify") as the `package` field, which the phone's /open_app
-            // handler rejected because PackageManager.getLaunchIntentForPackage
-            // returns null for non-package strings. The fuzzy match (exact →
-            // prefix → contains, all case-insensitive) covers most natural
-            // utterances without needing a maintained alias table.
             is VoiceIntent.OpenApp -> {
                 when (val resolution = resolveAppPackage(intent.appName)) {
                     is AppResolution.Found -> {
@@ -410,55 +402,190 @@ internal class RealVoiceBridgeIntentHandler(
                 androidToolName = "android_press_key",
                 androidToolArgsJson = toolArgs { put("key", "home") },
             )
+            VoiceIntent.EmergencyStop -> IntentResult.Handled(
+                intentLabel = "Stop Everything",
+                spokenConfirmation = "Stopped all hands actions.",
+                requiresConfirmation = false,
+            )
         }
+    }
+
+    override suspend fun tryResolveSpokenApproval(
+        transcribedText: String,
+        voiceMatchResult: com.hermesandroid.relay.wake.VoiceMatchResult?,
+    ): IntentResult? {
+        val pending = pendingUnifiedAction
+        if (pending == null) {
+            val safety = com.hermesandroid.relay.bridge.BridgeSafetyManager.peek()
+            if (safety != null && safety.hasPendingConfirmation()) {
+                if (VoiceIntentClassifier.isSpokenApprovalNo(transcribedText)) {
+                    safety.denyActiveConfirmations()
+                    return IntentResult.Handled(
+                        intentLabel = "Action Denied",
+                        spokenConfirmation = "Cancelled.",
+                        requiresConfirmation = false,
+                        details = mapOf("status" to "cancelled"),
+                    )
+                }
+                if (VoiceIntentClassifier.isSpokenApprovalYes(transcribedText)) {
+                    val approved = safety.resolveConfirmationBySpokenYes(voiceMatchResult)
+                    return if (approved) {
+                        IntentResult.Handled(
+                            intentLabel = "Spoken Approval",
+                            spokenConfirmation = "Approved.",
+                            requiresConfirmation = false,
+                            details = mapOf("approval_mode" to "spoken_yes_modal"),
+                        )
+                    } else {
+                        IntentResult.Handled(
+                            intentLabel = "Tap Approval Required",
+                            spokenConfirmation = "Tap Allow on screen to confirm that action.",
+                            requiresConfirmation = true,
+                            details = mapOf("approval_mode" to "tap_required"),
+                        )
+                    }
+                }
+            }
+            return null
+        }
+        if (VoiceIntentClassifier.isSpokenApprovalNo(transcribedText)) {
+            cancelPending()
+            return IntentResult.Handled(
+                intentLabel = pending.label,
+                spokenConfirmation = "Cancelled.",
+                requiresConfirmation = false,
+                details = mapOf("status" to "cancelled"),
+            )
+        }
+        if (!VoiceIntentClassifier.isSpokenApprovalYes(transcribedText)) {
+            return null
+        }
+
+        val now = System.currentTimeMillis()
+        val proof = com.hermesandroid.relay.bridge.ApprovalProof(
+            actionFingerprint = pending.action.fingerprint(),
+            mode = com.hermesandroid.relay.bridge.ApprovalMode.SPOKEN_YES,
+            origin = com.hermesandroid.relay.bridge.ActionOrigin.OWNER_VOICE,
+            nonce = java.util.UUID.randomUUID().toString(),
+            issuedAtMs = now,
+            expiresAtMs = now + 15_000L,
+            voiceMatchResult = voiceMatchResult,
+        )
+        val registration = com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.shared
+            .registerApproval(pending.action, proof)
+
+        if (!registration.accepted) {
+            if (registration.fallbackToTap) {
+                // Voice match rejected or action requires tap: dispatch into
+                // the single on-device tap confirmation dialog without spoken bypass.
+                pendingUnifiedAction = null
+                pendingJob?.cancel()
+                pendingJob = null
+                val result = dispatch(pending.envelope)
+                onDispatchResult?.invoke(
+                    pending.label,
+                    result,
+                    pending.androidToolName,
+                    pending.androidToolArgsJson,
+                )
+                return IntentResult.Handled(
+                    intentLabel = pending.label,
+                    spokenConfirmation = "Voice match could not confirm that approval. Please confirm by tapping on screen.",
+                    requiresConfirmation = true,
+                    details = mapOf("reason" to registration.reason),
+                    androidToolName = pending.androidToolName,
+                    androidToolArgsJson = pending.androidToolArgsJson,
+                )
+            }
+            cancelPending()
+            return IntentResult.Handled(
+                intentLabel = pending.label,
+                spokenConfirmation = "Action blocked by safety gate.",
+                requiresConfirmation = false,
+                details = mapOf("error" to registration.reason),
+            )
+        }
+
+        // Single ask: the registered single-use proof is consumed inside
+        // BridgeCommandHandler without showing a second confirmation modal.
+        pendingUnifiedAction = null
+        pendingJob?.cancel()
+        pendingJob = null
+        val result = dispatch(pending.envelope)
+        onDispatchResult?.invoke(
+            pending.label,
+            result,
+            pending.androidToolName,
+            pending.androidToolArgsJson,
+        )
+        return IntentResult.Handled(
+            intentLabel = pending.label,
+            spokenConfirmation = if (result.isSuccess) "Done." else (result.errorMessage ?: "Could not complete action."),
+            requiresConfirmation = false,
+            details = mapOf("approval_mode" to "spoken_yes_single_ask"),
+            androidToolName = pending.androidToolName,
+            androidToolArgsJson = pending.androidToolArgsJson,
+        )
     }
 
     override fun cancelPending() {
         val job = pendingJob
         pendingJob = null
+        pendingUnifiedAction = null
         if (job != null) {
             Log.i(TAG, "cancelPending: user cancelled in-flight confirmation")
             job.cancel()
         }
     }
 
-    override fun hasPendingDestructive(): Boolean = pendingJob?.isActive == true
+    override fun hasPendingDestructive(): Boolean =
+        pendingUnifiedAction != null || pendingJob?.isActive == true
 
     // ---------------------------------------------------------------------
     // Dispatch helpers
     // ---------------------------------------------------------------------
 
-    private fun handleDestructive(
+    /**
+     * Unified single-ask staging for everyday owner-ordered voice actions.
+     *
+     * Unlike the legacy 5-second auto-send countdown (which fired on silence
+     * and then showed a second confirmation modal), this holds the action for
+     * explicit voice-matched "yes" OR falls back to a single tap modal on
+     * timeout — silence is NEVER treated as approval (§7).
+     */
+    private fun handleUnifiedSpokenOrTap(
         label: String,
         spokenConfirmation: String,
+        action: com.hermesandroid.relay.bridge.HandsAction,
         envelope: Envelope,
         details: Map<String, String> = emptyMap(),
-        // === v0.4.1 voice-intent → server session sync ===
-        // Hermes plugin tool name + JSON-encoded args this dispatch maps to.
-        // Forwarded into IntentResult.Handled so VoiceViewModel can stitch a
-        // structured VoiceIntentTrace onto the chat scroll's voice-intent
-        // bubble; VoiceIntentSyncBuilder then materializes a synthetic
-        // OpenAI tool_call from the trace on the next chat send.
         androidToolName: String? = null,
         androidToolArgsJson: String = "{}",
-        // === END v0.4.1 ===
     ): IntentResult.Handled {
-        // Notify the UI BEFORE launching the countdown coroutine so the
-        // progress animation starts in lockstep with the real delay. If
-        // we invoked this after launch(), there's a small window where
-        // the delay timer is running but the overlay shows nothing.
+        val staged = PendingUnifiedVoiceAction(
+            label = label,
+            action = action,
+            envelope = envelope,
+            androidToolName = androidToolName,
+            androidToolArgsJson = androidToolArgsJson,
+        )
+        pendingUnifiedAction = staged
         onCountdownStart?.invoke(label, CONFIRMATION_DELAY_MS)
         pendingJob = ownScope.launch {
             try {
                 delay(CONFIRMATION_DELAY_MS)
-                val result = dispatch(envelope)
-                Log.i(TAG, "$label: dispatched after confirmation window (status=${result.status})")
-                // Emit follow-up chat trace with the real outcome — "SMS
-                // sent" / "user denied" / "permission missing" etc.
-                // androidToolName + args propagate so VoiceViewModel can
-                // build a structured VoiceIntentTrace for v0.4.1 sync.
-                onDispatchResult?.invoke(label, result, androidToolName, androidToolArgsJson)
+                // Silence is never approval (§7): if not answered by spoken yes,
+                // hand off once to the tap confirmation dialog (which itself
+                // fails closed on timeout or deny).
+                if (pendingUnifiedAction === staged) {
+                    pendingUnifiedAction = null
+                    val result = dispatch(envelope)
+                    onDispatchResult?.invoke(label, result, androidToolName, androidToolArgsJson)
+                }
             } catch (_: kotlinx.coroutines.CancellationException) {
+                if (pendingUnifiedAction === staged) {
+                    pendingUnifiedAction = null
+                }
                 Log.i(TAG, "$label: cancelled before dispatch")
                 onDispatchResult?.invoke(
                     label,
@@ -917,6 +1044,7 @@ internal class RealVoiceBridgeIntentHandler(
             put("body", buildJsonObject {
                 put("to", resolvedNumber)
                 put("body", i.body)
+                put("origin", "owner_voice")
             })
             put("source", "voice")
         },
@@ -944,6 +1072,7 @@ internal class RealVoiceBridgeIntentHandler(
             put("path", "/open_app")
             put("body", buildJsonObject {
                 put("package", resolvedPackage)
+                put("origin", "owner_voice")
             })
             put("source", "voice")
         },
@@ -958,6 +1087,7 @@ internal class RealVoiceBridgeIntentHandler(
             put("path", "/tap_text")
             put("body", buildJsonObject {
                 put("text", i.target)
+                put("origin", "owner_voice")
             })
             put("source", "voice")
         },
@@ -972,6 +1102,7 @@ internal class RealVoiceBridgeIntentHandler(
             put("path", "/press_key")
             put("body", buildJsonObject {
                 put("key", key)
+                put("origin", "owner_voice")
             })
             put("source", "voice")
         },

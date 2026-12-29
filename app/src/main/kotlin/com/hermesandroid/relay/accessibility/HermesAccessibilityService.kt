@@ -173,6 +173,19 @@ class HermesAccessibilityService : AccessibilityService() {
                     currentApp = pkg
                 }
             }
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START -> {
+                if (cachedMasterEnabled &&
+                    AgentGestureWindow.isHandsAutomationActive() &&
+                    !AgentGestureWindow.isAgentGestureActive()
+                ) {
+                    Log.i(TAG, "User touch takeover detected — hard-pausing hands automation")
+                    AgentGestureWindow.clearHandsAutomationActive()
+                    com.hermesandroid.relay.bridge.BridgeSafetyManager.peek()
+                        ?.emergencyStop("user_touch_takeover")
+                        ?: com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate.shared
+                            .onUserTouchTakeover("screen_touch")
+                }
+            }
             else -> {
                 // Other event types are declared in the config XML for
                 // future safety rails (blocklist enforcement via
@@ -231,6 +244,11 @@ class HermesAccessibilityService : AccessibilityService() {
     private var cachedMasterEnabled: Boolean = false
 
     fun isMasterEnabled(): Boolean = cachedMasterEnabled
+
+    fun isDeviceKeyguardLocked(): Boolean = runCatching {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+        km?.isKeyguardLocked == true
+    }.getOrDefault(false)
 
     /**
      * Snapshot the current root node of the active window. Returns null if

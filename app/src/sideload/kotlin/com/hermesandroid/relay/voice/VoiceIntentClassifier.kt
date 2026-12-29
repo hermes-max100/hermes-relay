@@ -50,15 +50,31 @@ internal sealed class VoiceIntent {
     data class Tap(val target: String) : VoiceIntent()
     data object Back : VoiceIntent()
     data object Home : VoiceIntent()
+    data object EmergencyStop : VoiceIntent()
 }
 
 internal object VoiceIntentClassifier {
 
     // Filler words that commonly prefix a command. Stripped before matching
-    // so "hey could you please text Sam I'll be late" still fires SendSms.
+    // so "hey jarvis please text Sam saying I'll be late" still fires SendSms.
     private val FILLERS = Regex(
-        "^(?:hey(?:\\s+hermes)?|okay|ok|um+|uh+|please|" +
+        "^(?:hey(?:\\s+(?:hermes|jarvis|alfred|lex|brainiac))?|okay|ok|um+|uh+|please|" +
             "can\\s+you|could\\s+you|would\\s+you|will\\s+you)\\s+",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val EMERGENCY_STOP = Regex(
+        "^(?:stop\\s+everything|emergency\\s+stop|halt\\s+hands|stop\\s+hands)\\s*$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SPOKEN_YES = Regex(
+        "^(?:yes|yeah|yep|yes\\s+send\\s+it|yes\\s+do\\s+it|confirm|go\\s+ahead|approve)\\s*$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val SPOKEN_NO = Regex(
+        "^(?:no|nope|cancel|stop|never\\s+mind|don'?t|abort|deny)\\s*$",
         RegexOption.IGNORE_CASE,
     )
 
@@ -76,15 +92,6 @@ internal object VoiceIntentClassifier {
 
     // Indirect-object form:
     //   send X a text saying Y  |  send X a message that Y  |  shoot X an sms: Y
-    // English has two equally-natural SMS phrasings — direct ("text Sam hello",
-    // "send a text to Sam") and indirect ("send Sam a text"). Pre-0.4.0 the
-    // classifier only covered direct, so utterances like "Can you send Hannah
-    // a text saying hi?" (filler-stripped to "send Hannah a text saying hi")
-    // fell through to the LLM. Bailey hit this 2026-04-15. This pattern
-    // anchors on the second "text/message/sms" keyword AFTER the contact,
-    // which prevents it from false-matching the direct "send a text to X"
-    // form (no second keyword there). Non-greedy contact capture is safe
-    // because the anchor is mandatory.
     private val SMS_INDIRECT = Regex(
         "^(?:send|shoot)\\s+" +
             "(?<contact>[\\w'\\- ]+?)\\s+" +
@@ -124,6 +131,16 @@ internal object VoiceIntentClassifier {
         RegexOption.IGNORE_CASE,
     )
 
+    fun isSpokenApprovalYes(rawText: String): Boolean {
+        val cleaned = rawText.trim().trimEnd('.', '!', '?')
+        return cleaned.isNotEmpty() && SPOKEN_YES.matches(cleaned)
+    }
+
+    fun isSpokenApprovalNo(rawText: String): Boolean {
+        val cleaned = rawText.trim().trimEnd('.', '!', '?')
+        return cleaned.isNotEmpty() && SPOKEN_NO.matches(cleaned)
+    }
+
     /**
      * Run all patterns against [rawText]. Returns the first match or null
      * if nothing looks like a phone-control intent.
@@ -134,10 +151,10 @@ internal object VoiceIntentClassifier {
         val text = rawText.trim().replace(FILLERS, "").trim().trimEnd('.', '!', '?')
         if (text.isBlank()) return null
 
+        if (EMERGENCY_STOP.matchEntire(text) != null) return VoiceIntent.EmergencyStop
+
         // Ordered: match the most specific patterns first so "text" doesn't
-        // accidentally match an OpenApp for "open text" (it wouldn't anyway
-        // because the open regex requires the verb first, but keep the
-        // ordering defensive).
+        // accidentally match an OpenApp for "open text".
         SMS_WITH_SEPARATOR.matchEntire(text)?.let { m ->
             val contact = m.groups["contact"]?.value?.trim().orEmpty()
             val body = m.groups["body"]?.value?.trim().orEmpty()

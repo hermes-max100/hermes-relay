@@ -256,10 +256,13 @@ class ActionExecutor(private val service: HermesAccessibilityService) {
                 while (current != null && depth < PARENT_WALK_MAX) {
                     if (current.isClickable) {
                         val clicked = try {
+                            AgentGestureWindow.markAgentGestureStarted()
                             current.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                         } catch (t: Throwable) {
                             Log.w(TAG, "performAction(ACTION_CLICK) threw: ${t.message}")
                             false
+                        } finally {
+                            AgentGestureWindow.markAgentGestureEnded()
                         }
                         if (clicked) {
                             val via = if (depth == 0) "direct click" else "parent click ($depth levels up)"
@@ -660,23 +663,40 @@ class ActionExecutor(private val service: HermesAccessibilityService) {
             val focused = reader.findFocusedInput(ownedRoots)
                 ?: return@wakeForAction ActionResult.failure("no focused editable field")
 
+            // Hard block: NEVER type into password, PIN, passcode, or OTP fields.
+            if (isSecretInputField(focused)) {
+                @Suppress("DEPRECATION")
+                try { focused.recycle() } catch (_: Throwable) { }
+                return@wakeForAction ActionResult.failure(
+                    "Blocked: cannot type into password or secret input field",
+                    mapOf(
+                        "error_code" to "password_field_blocked",
+                        "status" to "blocked",
+                        "final" to true,
+                    ),
+                )
+            }
+
             val args = Bundle().apply {
                 putCharSequence(
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                     text
                 )
             }
+            AgentGestureWindow.markAgentGestureStarted()
             val performed = try {
                 focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
             } catch (t: Throwable) {
                 Log.w(TAG, "ACTION_SET_TEXT threw: ${t.message}")
                 false
             } finally {
+                AgentGestureWindow.markAgentGestureEnded()
                 @Suppress("DEPRECATION")
                 try { focused.recycle() } catch (_: Throwable) { }
             }
 
             if (performed) {
+                // Never log or echo typed text; return only character count.
                 ActionResult.ok(mapOf("length" to text.length))
             } else {
                 ActionResult.failure("ACTION_SET_TEXT refused by target view")
@@ -687,6 +707,28 @@ class ActionExecutor(private val service: HermesAccessibilityService) {
                 try { r.recycle() } catch (_: Throwable) { }
             }
         }
+    }
+
+    internal fun isSecretInputField(node: AccessibilityNodeInfo): Boolean {
+        if (node.isPassword) return true
+        val inputType = node.inputType
+        val inputClass = inputType and android.text.InputType.TYPE_MASK_CLASS
+        val variation = inputType and android.text.InputType.TYPE_MASK_VARIATION
+        val isPasswordInputType = (inputClass == android.text.InputType.TYPE_CLASS_TEXT &&
+            (variation == android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) ||
+            (inputClass == android.text.InputType.TYPE_CLASS_NUMBER &&
+                variation == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        if (isPasswordInputType) return true
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString().orEmpty()
+        } else {
+            ""
+        }
+        val viewId = node.viewIdResourceName.orEmpty()
+        val desc = node.contentDescription?.toString().orEmpty()
+        return SECRET_FIELD_HINT_REGEX.containsMatchIn("$hint $viewId $desc")
     }
 
     /**
@@ -1072,28 +1114,34 @@ class ActionExecutor(private val service: HermesAccessibilityService) {
      * Android docs recommend — all gesture-state transitions happen on
      * the main looper anyway.
      */
-    private suspend fun dispatchGesture(gesture: GestureDescription): Boolean =
-        suspendCancellableCoroutine { cont ->
-            val handler = Handler(Looper.getMainLooper())
-            val callback = object : AccessibilityService.GestureResultCallback() {
-                override fun onCompleted(gesture: GestureDescription?) {
-                    if (cont.isActive) cont.resume(true)
-                }
+    private suspend fun dispatchGesture(gesture: GestureDescription): Boolean {
+        AgentGestureWindow.markAgentGestureStarted()
+        return try {
+            suspendCancellableCoroutine { cont ->
+                val handler = Handler(Looper.getMainLooper())
+                val callback = object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gesture: GestureDescription?) {
+                        if (cont.isActive) cont.resume(true)
+                    }
 
-                override fun onCancelled(gesture: GestureDescription?) {
-                    if (cont.isActive) cont.resume(false)
+                    override fun onCancelled(gesture: GestureDescription?) {
+                        if (cont.isActive) cont.resume(false)
+                    }
+                }
+                val accepted = try {
+                    service.dispatchGesture(gesture, callback, handler)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "dispatchGesture threw: ${t.message}")
+                    false
+                }
+                if (!accepted && cont.isActive) {
+                    cont.resume(false)
                 }
             }
-            val accepted = try {
-                service.dispatchGesture(gesture, callback, handler)
-            } catch (t: Throwable) {
-                Log.w(TAG, "dispatchGesture threw: ${t.message}")
-                false
-            }
-            if (!accepted && cont.isActive) {
-                cont.resume(false)
-            }
+        } finally {
+            AgentGestureWindow.markAgentGestureEnded()
         }
+    }
 
     /**
      * v0.4.1 — surface a keyguard-aware error string when a gesture
@@ -1838,4 +1886,59 @@ class ActionExecutor(private val service: HermesAccessibilityService) {
         else -> "RESULT_$result"
     }
 
+}
+
+private val SECRET_FIELD_HINT_REGEX = Regex(
+    "(password|passcode|pin_code|pin code|otp|one[- ]?time[- ]?code|security[- ]?code|cvv|passphrase)",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * Coordinates synthetic agent gesture windows vs physical user touch takeover.
+ *
+ * When a hands automation session is active and a physical screen touch arrives
+ * outside an active synthetic gesture window, [HermesAccessibilityService]
+ * immediately pauses automation via [com.hermesandroid.relay.bridge.UnifiedHandsSafetyGate].
+ */
+object AgentGestureWindow {
+    private const val GESTURE_GRACE_MS = 250L
+    private const val AUTOMATION_SESSION_TTL_MS = 60_000L
+
+    private val inFlightCount = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile
+    private var lastGestureEndedAtMs: Long = 0L
+    @Volatile
+    private var lastAutomationActionAtMs: Long = 0L
+
+    fun markHandsAutomationActive(nowMs: Long = System.currentTimeMillis()) {
+        lastAutomationActionAtMs = nowMs
+    }
+
+    fun clearHandsAutomationActive() {
+        lastAutomationActionAtMs = 0L
+    }
+
+    fun isHandsAutomationActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val last = lastAutomationActionAtMs
+        return last > 0L && (nowMs - last) <= AUTOMATION_SESSION_TTL_MS
+    }
+
+    fun markAgentGestureStarted(nowMs: Long = System.currentTimeMillis()) {
+        lastAutomationActionAtMs = nowMs
+        inFlightCount.incrementAndGet()
+    }
+
+    fun markAgentGestureEnded(nowMs: Long = System.currentTimeMillis()) {
+        inFlightCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        lastGestureEndedAtMs = nowMs
+    }
+
+    fun isAgentGestureActive(nowMs: Long = System.currentTimeMillis()): Boolean =
+        inFlightCount.get() > 0 || (nowMs - lastGestureEndedAtMs) <= GESTURE_GRACE_MS
+
+    internal fun resetForTest() {
+        inFlightCount.set(0)
+        lastGestureEndedAtMs = 0L
+        lastAutomationActionAtMs = 0L
+    }
 }

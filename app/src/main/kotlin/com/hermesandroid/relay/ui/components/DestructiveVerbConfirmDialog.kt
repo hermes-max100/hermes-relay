@@ -32,30 +32,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.hermesandroid.relay.R
+import com.hermesandroid.relay.accessibility.ScreenReader
+import com.hermesandroid.relay.bridge.ReservedSafetyControlBounds
 import com.hermesandroid.relay.ui.theme.appearanceRoundedCornerShape
 
 /**
  * Phase 3 — safety-rails `bridge-safety-rails`
  *
- * Destructive-verb confirmation modal content. Rendered inside a
- * [BridgeStatusOverlay] SYSTEM_ALERT_WINDOW ComposeView — NOT a Compose
- * `Dialog`, because Dialogs require an Activity window and we're sitting
- * on a WindowManager overlay. The parent overlay supplies the dim + the
- * full-screen-touch-interceptor; this composable only draws the card.
+ * Unified confirmation modal rendered inside a [BridgeStatusOverlay]
+ * SYSTEM_ALERT_WINDOW ComposeView.
  *
- * Shows the agent's exact requested action + the flagged verb so the
- * user isn't guessing what they're allowing. Two buttons:
- *  - Deny (filled primary, the dominant safe default) — caller maps to false
- *  - Allow (low-emphasis amber outline) — caller maps to true
- *
- * Kept UI-layer stateless: both `onAllow` and `onDeny` return directly.
- * The callers in [BridgeStatusOverlay] update the overlay registry and
- * resolve the pending `CompletableDeferred`.
+ * Shows the exact requested action + approval mode:
+ *  - Tap-only actions (spending, secrets/sign-ins, permanent deletion, trades,
+ *    contracts, legal filings, installs, privileged routes): explicit tap
+ *    required, voice approval disabled, no "Don't ask again" bypass.
+ *  - Everyday owner-ordered actions: allows voice-matched spoken "yes" or tap.
  */
 @Composable
 fun DestructiveVerbConfirmDialog(
@@ -64,20 +64,11 @@ fun DestructiveVerbConfirmDialog(
     fullText: String,
     onAllow: (trustVerb: Boolean) -> Unit,
     onDeny: () -> Unit,
+    allowSpokenYes: Boolean = false,
+    canRememberTrust: Boolean = verb.isNotBlank(),
 ) {
-    // Checkbox is always OFF when the dialog opens — the user must
-    // actively opt in to bypass future prompts. Kept local-only: we only
-    // persist the verb to the trusted set when the user then taps Allow.
-    // Tapping Deny with the box checked does NOT add the verb (denying is
-    // not consent to anything).
     var trustVerb by remember { mutableStateOf(false) }
-    // Only offer the "Don't ask again" escape hatch when we actually have
-    // a specific verb to key the trust on. Routes like /call and
-    // /send_sms come through with verb="" and must always prompt — there's
-    // nothing to trust.
-    val canTrust = verb.isNotBlank()
-    // Root-fills-overlay-with-center-alignment. The overlay already applies
-    // FLAG_DIM_BEHIND so we only need to draw the card itself.
+    val canTrust = canRememberTrust && verb.isNotBlank()
     Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center,
@@ -146,15 +137,22 @@ fun DestructiveVerbConfirmDialog(
                 }
 
                 Text(
+                    text = if (allowSpokenYes) {
+                        "Owner voice match confirmed: say \"yes\" to approve once, or tap Allow / Deny."
+                    } else {
+                        "Explicit tap required. Spoken approval is disabled for this action."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                Text(
                     text = stringResource(R.string.destructive_confirm_warning),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
                 if (canTrust) {
-                    // "Don't ask again" row — whole row is clickable so the
-                    // label is a tappable target (accessibility + fat-fingers).
-                    // Off by default on every open; see the @Composable KDoc.
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -181,19 +179,18 @@ fun DestructiveVerbConfirmDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    // Deny is the dominant, safe default. Denying never writes
-                    // trust — even if the user ticked the checkbox first.
                     Button(
                         modifier = Modifier.weight(1f),
                         onClick = onDeny,
                     ) {
                         Text(stringResource(R.string.destructive_confirm_deny))
                     }
-                    // Allow is intentionally lower-emphasis (amber caution, not a
-                    // loud red CTA) so proceeding with a risky action never reads
-                    // as the default tap. Weight comes from the wording.
                     OutlinedButton(
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics {
+                                contentDescription = ReservedSafetyControlBounds.RESERVED_ALLOW_TAG
+                            },
                         onClick = { onAllow(trustVerb && canTrust) },
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = Color(0xFFE65100),
@@ -225,34 +222,41 @@ private fun verbPhrase(method: String, verb: String): String {
 }
 
 /**
- * Small floating status chip shown in the top-right of the screen when
- * the user has opted in via `BridgeSafetySettings.statusOverlayEnabled`.
- * Pure visual — no gesture handling, the parent overlay is FLAG_NOT_FOCUSABLE
- * so taps pass through to whatever's underneath.
+ * Floating status chip with a persistent physical-user STOP control.
  *
- * Kept in this file so [BridgeStatusOverlay] only imports one component
- * package.
+ * The STOP pill's screen bounds are published to [ReservedSafetyControlBounds]
+ * so model-issued taps/gestures are hard-blocked from interacting with it.
  */
 @Composable
-fun BridgeStatusOverlayChip(unattended: Boolean = false) {
-    // v0.4.1: when unattended access is on, the chip uses an amber dot
-    // and "Unattended ON" label so the user / a passerby can tell at a
-    // glance that the agent is permitted to wake the screen and drive
-    // the device. Default red dot + "Hermes active" preserves the v0.4
-    // appearance for the regular bridge-active path.
+fun BridgeStatusOverlayChip(
+    unattended: Boolean = false,
+    onEmergencyStop: (() -> Unit)? = null,
+    onStopBoundsChanged: ((ScreenReader.Bounds) -> Unit)? = null,
+) {
     val dotColor = if (unattended) Color(0xFFFFA000) else Color(0xFFE53935)
     val label = if (unattended) stringResource(R.string.destructive_chip_unattended) else stringResource(R.string.destructive_chip_active)
     Box(
         modifier = Modifier
+            .onGloballyPositioned { coords ->
+                val rect = coords.boundsInWindow()
+                onStopBoundsChanged?.invoke(
+                    ScreenReader.Bounds(
+                        left = rect.left.toInt(),
+                        top = rect.top.toInt(),
+                        right = rect.right.toInt(),
+                        bottom = rect.bottom.toInt(),
+                    )
+                )
+            }
             .background(
-                color = Color(0xFF1A1A2E).copy(alpha = 0.85f),
-                shape = appearanceRoundedCornerShape(12.dp),
+                color = Color(0xFF1A1A2E).copy(alpha = 0.90f),
+                shape = appearanceRoundedCornerShape(14.dp),
             )
             .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -266,6 +270,27 @@ fun BridgeStatusOverlayChip(unattended: Boolean = false) {
                 color = Color.White,
                 fontWeight = FontWeight.Medium,
             )
+            if (onEmergencyStop != null) {
+                Box(
+                    modifier = Modifier
+                        .background(
+                            color = Color(0xFFD32F2F),
+                            shape = appearanceRoundedCornerShape(8.dp),
+                        )
+                        .semantics {
+                            contentDescription = ReservedSafetyControlBounds.RESERVED_STOP_TAG
+                        }
+                        .clickable { onEmergencyStop() }
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = "STOP",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
         }
     }
 }

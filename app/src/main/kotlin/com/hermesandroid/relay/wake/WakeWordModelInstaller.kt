@@ -44,7 +44,8 @@ class WakeWordModelInstaller(
                 MODEL_ARTIFACTS.forEach { artifact ->
                     downloadVerified(artifact, File(staging, artifact.fileName))
                 }
-                File(staging, KEYWORDS_FILE).writeText(KEYWORDS_CONTENT, Charsets.UTF_8)
+                val keywordsText = buildKeywordsContent(File(staging, TOKENS_FILE))
+                File(staging, KEYWORDS_FILE).writeText(keywordsText, Charsets.UTF_8)
                 File(staging, INSTALL_MARKER).writeText(MODEL_VERSION, Charsets.UTF_8)
 
                 modelRoot.deleteRecursively()
@@ -69,14 +70,21 @@ class WakeWordModelInstaller(
             if (!file.isFile || file.length() != artifact.byteLength) return null
             artifact.fileName to file
         }
+        val tokensFile = byName.getValue(TOKENS_FILE)
+        val expectedKeywords = buildKeywordsContent(tokensFile)
         val keywords = File(modelRoot, KEYWORDS_FILE)
-        if (!keywords.isFile || keywords.readText(Charsets.UTF_8) != KEYWORDS_CONTENT) return null
+        if (!keywords.isFile || keywords.readText(Charsets.UTF_8) != expectedKeywords) {
+            // Weights and tokens are already integrity-verified; upgrade keywords.txt
+            // locally so adding JARVIS/persona wake phrases never forces a re-download.
+            runCatching { keywords.writeText(expectedKeywords, Charsets.UTF_8) }
+                .onFailure { return null }
+        }
         return WakeWordModelFiles(
             directory = modelRoot,
             encoder = byName.getValue(ENCODER_FILE),
             decoder = byName.getValue(DECODER_FILE),
             joiner = byName.getValue(JOINER_FILE),
-            tokens = byName.getValue(TOKENS_FILE),
+            tokens = tokensFile,
             keywords = keywords,
         )
     }
@@ -136,9 +144,84 @@ class WakeWordModelInstaller(
         const val JOINER_FILE = "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
         const val TOKENS_FILE = "tokens.txt"
 
-        // Generated with this model's published SentencePiece vocabulary.
-        // No arbitrary-phrase tokenizer is bundled in the first release.
-        const val KEYWORDS_CONTENT = "▁HE Y ▁HER ME S @HEY_HERMES\n"
+        /**
+         * Fallback SentencePiece keyword table covering upstream "Hey Hermes"
+         * plus the JARVIS and persona wake phrases. When `tokens.txt` is on
+         * disk, [buildKeywordsContent] validates every piece against the
+         * installed vocabulary before writing `keywords.txt`.
+         */
+        val KEYWORDS_CONTENT: String = SUPPORTED_WAKE_PHRASES.joinToString("\n", postfix = "\n") {
+            "${it.fallbackBpeTokens} @${it.keywordTag}"
+        }
+
+        /**
+         * Build `keywords.txt` validated against the model's `tokens.txt`
+         * vocabulary using greedy longest-piece matching so sherpa-onnx never
+         * encounters an out-of-vocabulary subword unit.
+         */
+        fun buildKeywordsContent(
+            tokensFile: File?,
+            phrases: List<WakePhrase> = SUPPORTED_WAKE_PHRASES,
+        ): String {
+            val vocab = tokensFile
+                ?.takeIf { it.isFile }
+                ?.let { file ->
+                    runCatching {
+                        file.readLines(Charsets.UTF_8)
+                            .mapNotNull { line -> line.trim().split(' ').firstOrNull()?.takeIf { it.isNotEmpty() } }
+                            .toSet()
+                    }.getOrNull()
+                }
+                ?.takeIf { it.isNotEmpty() }
+                ?: return phrases.joinToString("\n", postfix = "\n") {
+                    "${it.fallbackBpeTokens} @${it.keywordTag}"
+                }
+
+            return buildKeywordsContentFromVocabulary(vocab, phrases)
+        }
+
+        internal fun buildKeywordsContentFromVocabulary(
+            vocab: Set<String>,
+            phrases: List<WakePhrase> = SUPPORTED_WAKE_PHRASES,
+        ): String = buildString {
+            for (phrase in phrases) {
+                val encoded = encodePhraseToVocabulary(phrase.displayPhrase, vocab)
+                    ?: phrase.fallbackBpeTokens
+                append(encoded)
+                append(" @")
+                append(phrase.keywordTag)
+                append('\n')
+            }
+        }
+
+        internal fun encodePhraseToVocabulary(
+            phrase: String,
+            vocab: Set<String>,
+        ): String? {
+            val words = phrase.trim().uppercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (words.isEmpty()) return null
+            val pieces = ArrayList<String>()
+            for (word in words) {
+                val candidate = "▁$word"
+                var cursor = 0
+                while (cursor < candidate.length) {
+                    var matched: String? = null
+                    var end = candidate.length
+                    while (end > cursor) {
+                        val slice = candidate.substring(cursor, end)
+                        if (slice in vocab) {
+                            matched = slice
+                            break
+                        }
+                        end--
+                    }
+                    if (matched == null) return null
+                    pieces.add(matched)
+                    cursor += matched.length
+                }
+            }
+            return pieces.joinToString(" ")
+        }
 
         private val MODEL_ARTIFACTS = listOf(
             ModelArtifact(

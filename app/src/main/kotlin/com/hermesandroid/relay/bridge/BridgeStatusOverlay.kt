@@ -112,6 +112,7 @@ class BridgeStatusOverlay(context: Context) : ConfirmationOverlayHost {
             }
             chipView = null
             chipUnattended = false
+            ReservedSafetyControlBounds.updateStopControlBounds(null)
             return
         }
         // If the chip is already showing AND the unattended flag matches,
@@ -124,6 +125,7 @@ class BridgeStatusOverlay(context: Context) : ConfirmationOverlayHost {
             runCatching { wm.removeView(chipView) }
                 .onFailure { Log.w(TAG, "removeView(chip rebuild) failed", it) }
             chipView = null
+            ReservedSafetyControlBounds.updateStopControlBounds(null)
         }
         if (!Settings.canDrawOverlays(appContext)) {
             Log.w(TAG, "setChipVisible: SYSTEM_ALERT_WINDOW not granted — skipping chip")
@@ -132,7 +134,27 @@ class BridgeStatusOverlay(context: Context) : ConfirmationOverlayHost {
 
         val compose = ComposeView(appContext).apply {
             setContent {
-                MaterialTheme { BridgeStatusOverlayChip(unattended = unattended) }
+                MaterialTheme {
+                    BridgeStatusOverlayChip(
+                        unattended = unattended,
+                        onEmergencyStop = {
+                            BridgeSafetyManager.peek()?.emergencyStop("overlay_stop_button")
+                                ?: UnifiedHandsSafetyGate.shared.emergencyStop("overlay_stop_button")
+                        },
+                        onStopBoundsChanged = { bounds ->
+                            val loc = IntArray(2)
+                            getLocationOnScreen(loc)
+                            ReservedSafetyControlBounds.updateStopControlBounds(
+                                com.hermesandroid.relay.accessibility.ScreenReader.Bounds(
+                                    left = loc[0] + bounds.left,
+                                    top = loc[1] + bounds.top,
+                                    right = loc[0] + bounds.right,
+                                    bottom = loc[1] + bounds.bottom,
+                                )
+                            )
+                        },
+                    )
+                }
             }
         }
         attachLifecycle(compose)
@@ -182,14 +204,14 @@ class BridgeStatusOverlay(context: Context) : ConfirmationOverlayHost {
                         method = request.method,
                         verb = request.verb,
                         fullText = request.text,
+                        allowSpokenYes = request.allowSpokenYes,
+                        canRememberTrust = request.canRememberTrust,
                         onAllow = { trustVerb ->
-                            // Persist the "don't ask again" choice BEFORE
-                            // dismissing so a slow write can't race a
-                            // follow-up command that arrives while we're
-                            // still tearing down the overlay. trustVerb is
-                            // already gated by the dialog on verb.isNotBlank,
-                            // so passing it through straight is safe.
-                            if (trustVerb && request.verb.isNotBlank()) {
+                            if (trustVerb &&
+                                request.canRememberTrust &&
+                                request.verb.isNotBlank() &&
+                                !UnifiedHandsSafetyGate.isTapOnlyVerb(request.verb)
+                            ) {
                                 BridgeSafetyManager.peek()
                                     ?.trustDestructiveVerb(request.verb)
                             }
@@ -226,12 +248,14 @@ class BridgeStatusOverlay(context: Context) : ConfirmationOverlayHost {
             return
         }
         activeConfirmations[request.id] = compose
+        ReservedSafetyControlBounds.setConfirmationDialogActive(true)
     }
 
     override fun dismissConfirmation(requestId: Long) {
         val view = activeConfirmations.remove(requestId) ?: return
         runCatching { wm.removeView(view) }
             .onFailure { Log.w(TAG, "removeView(confirm $requestId) failed", it) }
+        ReservedSafetyControlBounds.setConfirmationDialogActive(activeConfirmations.isNotEmpty())
     }
 
     // ── Internals ────────────────────────────────────────────────────────
