@@ -2,6 +2,9 @@ name: CI — JARVIS Mobile
 
 on:
   pull_request:
+    branches:
+      - main
+      - dev
     paths:
       - "app/**"
       - "docs/jarvis/**"
@@ -14,6 +17,7 @@ on:
     paths:
       - "app/**"
       - ".github/workflows/ci-jarvis-mobile.yml"
+  workflow_dispatch:
 
 concurrency:
   group: jarvis-mobile-${{ github.ref }}
@@ -53,3 +57,82 @@ jobs:
           name: jarvis-mobile-test-reports
           path: app/build/reports/tests/
           retention-days: 7
+
+  sideload-candidate-apk:
+    name: Assemble sideload candidate APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6.3.0
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
+
+      - name: Assemble sideloadCandidate APK
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REF_NAME: ${{ github.ref_name }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          chmod +x ./gradlew
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
+            SOURCE_LABEL="PR #${PR_NUMBER}"
+            SOURCE_REF="pull_request:${PR_NUMBER}"
+          else
+            SOURCE_LABEL="${REF_NAME}"
+            SOURCE_REF="branch:${REF_NAME}"
+          fi
+          ./gradlew :app:assembleSideloadCandidate --no-daemon --console=plain \
+            -Pcandidate.kind=review \
+            -Pcandidate.label="$SOURCE_LABEL" \
+            -Pcandidate.sourceRef="$SOURCE_REF" \
+            -Pcandidate.sourceSha="$SOURCE_SHA"
+
+      - name: Verify candidate identity and checksums
+        run: |
+          apk="$(find app/build/outputs/apk/sideload/candidate -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$apk"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -d "$sdk_root/build-tools"
+          aapt="$(find "$sdk_root/build-tools" -type f -name aapt -print | sort -V | tail -1)"
+          if [ -z "$aapt" ]; then
+            aapt="$(find "$sdk_root/build-tools" -type f -name aapt2 -print | sort -V | tail -1)"
+          fi
+          test -x "$aapt"
+          badging="$("$aapt" dump badging "$apk")"
+          printf '%s\n' "$badging" | grep -F "package: name='com.axiomlabs.hermesrelay.sideload.candidate'"
+          printf '%s\n' "$badging" | grep -F "application-label:'HR Candidate'"
+
+          rm -rf sideload-candidate-artifact
+          mkdir -p sideload-candidate-artifact
+          cp app/build/outputs/apk/sideload/candidate/*.apk sideload-candidate-artifact/
+          (
+            cd sideload-candidate-artifact
+            sha256sum *.apk > SHA256SUMS.txt
+            ls -lh *.apk SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload sideloadCandidate APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hermes-relay-sideload-candidate-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            sideload-candidate-artifact/*.apk
+            sideload-candidate-artifact/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
